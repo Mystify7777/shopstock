@@ -18,6 +18,7 @@ import { createSyncDrainer } from './data/sync/syncDrainer.js';
 import { createSyncStatusObserver } from './data/sync/syncStatusObserver.js';
 import AppErrorBoundary from './components/AppErrorBoundary.jsx';
 import { triggerStartupSync, registerConnectivitySyncTrigger } from './data/sync/syncTriggers.js';
+import { registerMutationSyncTrigger } from './data/sync/syncMutationTrigger.js';
 import { AppProvider } from './contexts/AppContext.jsx';
 import { normalizeApiBaseUrl } from './config/apiBaseUrl.js';
 import './styles/tokens.css';
@@ -106,6 +107,13 @@ void triggerStartupSync({ authManager, syncDrainer });
 // 401-recovery path already handles an unauthenticated drain attempt
 // correctly).
 registerConnectivitySyncTrigger({ syncDrainer });
+
+// Issue #41 — mutation trigger: drains promptly once a local mutation has
+// been durably committed to the sync queue (and, while the browser reports
+// offline, leaves it queued for the 'online' trigger above). Without it a
+// signed-in, online user's changes waited for the next reload. See
+// syncMutationTrigger.js.
+registerMutationSyncTrigger({ db, syncDrainer });
 
 // Phase 6D-4 (login-triggered sync) is deferred -- no login UI exists
 // yet to attach it to. See syncTriggers.js's header comment for the
