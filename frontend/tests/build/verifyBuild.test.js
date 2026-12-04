@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadEnv } from 'vite';
 import { FIXTURE_API_ORIGIN, LOOPBACK_ORIGIN_PATTERN, verifyDist } from '../../scripts/verify-build.mjs';
 
 const FRONTEND_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
@@ -313,4 +314,30 @@ describe('the command line, against a real build', () => {
     expect(result.status).toBe(1);
     expect(result.stdout).toContain('is required for a production build');
   }, 60000);
+});
+
+// verify-build.mjs reads the configured origin with Vite's loadEnv(). CI sets
+// VITE_API_BASE_URL in the process environment, and a developer may also have a
+// .env file, so which one wins decides whether CI tests the origin it configured.
+// This pins the behavior the script relies on: the process environment wins.
+describe('configuration precedence: the process environment beats a .env file', () => {
+  let envDir;
+  let saved;
+  beforeEach(() => {
+    envDir = mkdtempSync(join(tmpdir(), 'shopstock-env-'));
+    writeFileSync(join(envDir, '.env.production'), 'VITE_API_BASE_URL=https://from-the-file.test\n');
+    saved = process.env.VITE_API_BASE_URL;
+  });
+  afterEach(() => {
+    if (saved === undefined) delete process.env.VITE_API_BASE_URL;
+    else process.env.VITE_API_BASE_URL = saved;
+    rmSync(envDir, { recursive: true, force: true });
+  });
+
+  it('uses the .env file value when the process environment has none, and the process value when it does', () => {
+    delete process.env.VITE_API_BASE_URL;
+    expect(loadEnv('production', envDir, 'VITE_').VITE_API_BASE_URL).toBe('https://from-the-file.test');
+    process.env.VITE_API_BASE_URL = 'https://from-the-process.test';
+    expect(loadEnv('production', envDir, 'VITE_').VITE_API_BASE_URL).toBe('https://from-the-process.test');
+  });
 });

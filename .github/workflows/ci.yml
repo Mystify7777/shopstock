@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+# A newer run on the same branch or pull request makes an older one pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # Nothing later needs GitHub credentials, and pull requests run code
+          # supplied by contributors.
+          persist-credentials: false
+
+      # Node 26 matches the Vercel project's configured major.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            backend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+        working-directory: frontend
+
+      - name: Install backend dependencies
+        run: npm ci
+        working-directory: backend
+
+      # mongodb-memory-server downloads a MongoDB binary on first use. Keeping it
+      # in a fixed directory lets it be cached between runs.
+      - name: Cache the MongoDB test binary
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/mongodb-binaries
+          key: mongodb-binaries-${{ runner.os }}-${{ hashFiles('backend/package-lock.json') }}
+
+      - name: Frontend tests
+        run: npm run verify:frontend
+
+      - name: Backend tests
+        run: npm run verify:backend
+        env:
+          MONGOMS_DOWNLOAD_DIR: ${{ runner.temp }}/mongodb-binaries
+
+      # The build guard refuses anything but a valid HTTPS origin, so CI supplies a
+      # placeholder. It is not a real deployment address.
+      - name: Production build and build checks
+        run: npm run verify:build
+        env:
+          VITE_API_BASE_URL: https://shopstock.example
+
+      # Only the lines this pull request adds: on a clean checkout a plain
+      # `git diff --check` would pass trivially.
+      - name: Whitespace check on the pull request's changes
+        if: github.event_name == 'pull_request'
+        run: git diff --check ${{ github.event.pull_request.base.sha }} HEAD
