@@ -189,8 +189,9 @@ curl -si -X OPTIONS https://api.example.com/api/auth/login \
 
 ## 8. `TRUST_PROXY`
 
-Login and token refresh are rate limited per client address: 10 attempts per 15
-minutes. Behind a hosting platform's reverse proxy, the server sees the proxy's
+Login and token refresh are rate limited per client address, each with its own counter:
+login allows 10 failed attempts per 15 minutes (successful sign-ins are not counted), and
+refresh allows 60 requests per 15 minutes. Behind a hosting platform's reverse proxy, the server sees the proxy's
 address for every request, so **with `TRUST_PROXY` unset everyone shares one limit**
 (it was demonstrated: requests from 40 different clients were limited together after
 10), and one person's failed logins, or a burst of devices refreshing their sessions,

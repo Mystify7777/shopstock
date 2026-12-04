@@ -3570,6 +3570,36 @@ device. A drain whose request is rejected is not caught (`void run()`), the same
 **Housekeeping.** The stale "Phase 6D-4 is deferred" comment in `main.jsx` was
 corrected: login-triggered sync is implemented in `LoginPage`.
 
+### Issue #45b — login and refresh no longer share one rate-limit budget
+
+**Problem.** `POST /login` and `POST /refresh` shared one limiter, 10 requests per 15
+minutes per IP, counting every request. The app refreshes its session on every full page
+load, so about ten reloads locked the owner out of signing in.
+
+**Fix.** `backend/src/middleware/authRateLimiter.js` now exports two limiters with
+separate counters, each wired to its own route in `authRoutes.js`:
+
+- `loginRateLimiter`: 10 per 15 minutes per IP, counting **failed** attempts only
+  (`skipSuccessfulRequests` with `requestWasSuccessful`: failed means a response status of
+  400 to 499; a 5xx, such as a database outage, does not use up the user's budget).
+  Brute-force protection is kept; a successful sign-in is not an attempt worth limiting. Successes
+  between failures do not reset the count.
+- `refreshRateLimiter`: 60 per 15 minutes per IP, counting every request. Refresh tokens
+  are long random secrets, so the limit only bounds abuse.
+
+The error body (`RATE_LIMITED`, 429) and message are unchanged, so the frontend needs no
+change. `AUTH_RATE_LIMIT_MAX_REQUESTS` is replaced by `LOGIN_RATE_LIMIT_MAX_FAILED_ATTEMPTS`
+and `REFRESH_RATE_LIMIT_MAX_REQUESTS`; the three proxy test files that imported it were
+updated.
+
+**The numbers are initial operational limits, not researched values.** Review them against
+real use.
+
+**Verified.** The limiter and proxy test files pass, and the new tests fail when each old
+behaviour is put back (one shared limiter; counting successes; both together). Not
+changed and not verified: `TRUST_PROXY` on Vercel, and the limit being per instance on a
+serverless host (G7 in `ROLLOUT_READINESS.md`).
+
 ## Phase 8 — Export + PWA polish + hardening — NOT STARTED
 
 > Candidate items surfaced during 7I. **Not scoped and not committed to;** listed

@@ -34,7 +34,8 @@ import mongoose from 'mongoose';
 import { createApp } from '../src/app.js';
 import { createAuthRouter } from '../src/routes/authRoutes.js';
 import { errorHandler } from '../src/middleware/errorHandler.js';
-import { AUTH_RATE_LIMIT_MAX_REQUESTS } from '../src/middleware/authRateLimiter.js';
+import { LOGIN_RATE_LIMIT_MAX_FAILED_ATTEMPTS, REFRESH_RATE_LIMIT_MAX_REQUESTS, loginAttemptWasCounted } from '../src/middleware/authRateLimiter.js';
+import { AppError } from '../src/middleware/AppError.js';
 import { captureUnhandledErrorLog } from './helpers/captureUnhandledErrorLog.js';
 
 // This file never connects to MongoDB, and no test here should ever reach
@@ -212,23 +213,47 @@ describe('isolation guard', () => {
 });
 
 describe('auth rate limiting', () => {
+  const RATE_LIMITED = { error: { code: 'RATE_LIMITED', message: 'Too many attempts. Try again later.' } };
+  // A login that always fails, counting how many requests actually reached it.
+  const wrongPassword = (counter = { reached: 0 }) => ({
+    login: async () => {
+      counter.reached += 1;
+      throw new AppError('UNAUTHORIZED', 'Invalid username or password.');
+    }
+  });
+  const goodLogin = { username: 'shopowner', password: 'secret' };
+
   test('a login response carries the standard rate-limit headers, and the request reached the service', async () => {
     const { service, calls } = stubAuthService();
-    const res = await client(routerApp(service)).post('/api/auth/login', {
-      username: 'shopowner',
-      password: 'secret'
-    });
+    const res = await client(routerApp(service)).post('/api/auth/login', goodLogin);
 
     assert.equal(res.status, 200);
     assert.deepEqual(Object.keys(res.body).sort(), ['accessToken', 'refreshToken']);
     assert.deepEqual(
       calls.login.map(({ username, password }) => ({ username, password })),
-      [{ username: 'shopowner', password: 'secret' }]
+      [goodLogin]
     );
-    assert.equal(res.headers['ratelimit-limit'], String(AUTH_RATE_LIMIT_MAX_REQUESTS));
-    // Fresh client => this is its first counted request. Only true because
-    // the test cannot inherit another test's count.
-    assert.equal(res.headers['ratelimit-remaining'], String(AUTH_RATE_LIMIT_MAX_REQUESTS - 1));
+    assert.equal(res.headers['ratelimit-limit'], String(LOGIN_RATE_LIMIT_MAX_FAILED_ATTEMPTS));
+    // Only that the header is present and sensible. It is written while the request is
+    // still counted, and a successful request is subtracted afterwards, so it is NOT the
+    // budget left once the response is done. The next test checks the real counter.
+    assert.ok(Number(res.headers['ratelimit-remaining']) <= LOGIN_RATE_LIMIT_MAX_FAILED_ATTEMPTS);
+  });
+
+  test('a successful login leaves the counter where it was: the next request starts from the same count', async () => {
+    const { service } = stubAuthService();
+    const shared = client(routerApp(service));
+    const seen = [];
+    for (let i = 0; i < 3; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      const res = await shared.post('/api/auth/login', goodLogin);
+      seen.push(res.headers['ratelimit-remaining']);
+      // The subtraction happens once the response has finished; give it a moment.
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    // If a success stayed counted these would fall 9, 8, 7. They do not move.
+    assert.deepEqual(seen, Array(3).fill(String(LOGIN_RATE_LIMIT_MAX_FAILED_ATTEMPTS - 1)));
   });
 
   test('/logout is NOT rate-limited (no rate-limit headers), and still reaches the service', async () => {
@@ -241,43 +266,148 @@ describe('auth rate limiting', () => {
     assert.equal(res.headers['x-ratelimit-limit'], undefined);
   });
 
-  test('/refresh is rate-limited too (it shares the limiter with /login)', async () => {
+  test('/refresh is rate-limited with its OWN, larger budget', async () => {
     const { service } = stubAuthService();
     const res = await client(routerApp(service)).post('/api/auth/refresh', LOGOUT_BODY);
     assert.equal(res.status, 200);
-    assert.equal(res.headers['ratelimit-limit'], String(AUTH_RATE_LIMIT_MAX_REQUESTS));
+    assert.equal(res.headers['ratelimit-limit'], String(REFRESH_RATE_LIMIT_MAX_REQUESTS));
+    assert.ok(REFRESH_RATE_LIMIT_MAX_REQUESTS > LOGIN_RATE_LIMIT_MAX_FAILED_ATTEMPTS);
   });
 
-  // ---- the two tests below SHARE one IP on purpose: they verify cumulative limiting ----
+  // ---- the tests below SHARE one IP on purpose: they verify cumulative limiting ----
 
-  test('CUMULATIVE (one shared IP): exactly the limit is allowed; the next request is 429 RATE_LIMITED and never reaches the service', async () => {
-    const { service, calls } = stubAuthService();
-    const sharedClient = client(routerApp(service)); // one IP for all requests below, deliberately
-    const attempt = () => sharedClient.post('/api/auth/login', { username: 'x', password: 'y' });
+  test('LOGIN counts FAILED attempts: exactly the limit is answered, the next is 429 RATE_LIMITED and never reaches the service', async () => {
+    const counter = { reached: 0 };
+    const { service } = stubAuthService(wrongPassword(counter));
+    const shared = client(routerApp(service));
+    const attempt = () => shared.post('/api/auth/login', { username: 'x', password: 'y' });
 
-    for (let i = 1; i <= AUTH_RATE_LIMIT_MAX_REQUESTS; i += 1) {
-      // Sequential on purpose: the count must be reached one request at a time.
+    for (let i = 1; i <= LOGIN_RATE_LIMIT_MAX_FAILED_ATTEMPTS; i += 1) {
+      // Sequential on purpose: each failure must be counted before the next.
       // eslint-disable-next-line no-await-in-loop
-      const res = await attempt();
-      assert.equal(res.status, 200, `request ${i} of ${AUTH_RATE_LIMIT_MAX_REQUESTS} is within the limit`);
+      assert.equal((await attempt()).status, 401, `failed attempt ${i} is answered`);
     }
-    assert.equal(calls.login.length, AUTH_RATE_LIMIT_MAX_REQUESTS);
-
     const blocked = await attempt();
     assert.equal(blocked.status, 429);
-    assert.deepEqual(blocked.body, {
-      error: { code: 'RATE_LIMITED', message: 'Too many attempts. Try again later.' }
-    });
-    assert.equal(calls.login.length, AUTH_RATE_LIMIT_MAX_REQUESTS, 'a blocked request must not reach the service');
+    assert.deepEqual(blocked.body, RATE_LIMITED);
+    assert.equal(counter.reached, LOGIN_RATE_LIMIT_MAX_FAILED_ATTEMPTS, 'a blocked request must not reach the service');
   });
 
-  test('CUMULATIVE (one shared IP) but PER CLIENT: a blocked IP does not block a different one', async () => {
-    const { service } = stubAuthService();
-    const app = routerApp(service);
-    const noisy = client(app); // deliberately reused to exhaust its own counter
-    const quiet = client(app); // a different, fresh client
+  test('LOGIN: SUCCESSFUL sign-ins do not use up the budget', async () => {
+    const { service, calls } = stubAuthService();
+    const shared = client(routerApp(service));
+    const signIns = LOGIN_RATE_LIMIT_MAX_FAILED_ATTEMPTS * 3;
+    for (let i = 0; i < signIns; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      assert.equal((await shared.post('/api/auth/login', goodLogin)).status, 200);
+    }
+    assert.equal(calls.login.length, signIns);
+  });
 
-    for (let i = 0; i <= AUTH_RATE_LIMIT_MAX_REQUESTS; i += 1) {
+  test('LOGIN: successes between failures do not reset the count, so slow guessing is still stopped', async () => {
+    let fail = true;
+    const { service } = stubAuthService({
+      login: async () => {
+        if (fail) throw new AppError('UNAUTHORIZED', 'Invalid username or password.');
+        return { accessToken: 'a', refreshToken: 'r'.repeat(64) };
+      }
+    });
+    const shared = client(routerApp(service));
+    for (let i = 0; i < LOGIN_RATE_LIMIT_MAX_FAILED_ATTEMPTS; i += 1) {
+      fail = true;
+      // eslint-disable-next-line no-await-in-loop
+      await shared.post('/api/auth/login', goodLogin);
+      fail = false;
+      // eslint-disable-next-line no-await-in-loop
+      await shared.post('/api/auth/login', goodLogin);
+    }
+    fail = true;
+    assert.equal((await shared.post('/api/auth/login', goodLogin)).status, 429);
+  });
+
+  test('LOGIN: server errors (HTTP 500) do not use up the budget, while 400 and 401 still do', async (t) => {
+    captureUnhandledErrorLog(t); // the 500s log the real error; keep the test output clean
+    let outcome = 'boom';
+    const { service } = stubAuthService({
+      login: async () => {
+        if (outcome === 'boom') throw new Error('database unavailable');
+        throw new AppError('UNAUTHORIZED', 'Invalid username or password.');
+      }
+    });
+    const shared = client(routerApp(service));
+    const attempt = (body = { username: 'x', password: 'y' }) => shared.post('/api/auth/login', body);
+
+    // Far more server errors than the budget: none of them counts.
+    for (let i = 0; i < LOGIN_RATE_LIMIT_MAX_FAILED_ATTEMPTS * 3; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      assert.equal((await attempt()).status, 500);
+    }
+
+    // The full budget is still there for real failed attempts: a 400 (malformed) and
+    // 401s (wrong password) count, and only then is the next request blocked.
+    outcome = 'wrong password';
+    assert.equal((await attempt({})).status, 400);
+    for (let i = 1; i < LOGIN_RATE_LIMIT_MAX_FAILED_ATTEMPTS; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      assert.equal((await attempt()).status, 401, `failed attempt ${i + 1} is answered`);
+    }
+    assert.equal((await attempt()).status, 429);
+  });
+
+  test('which statuses count as a failed login attempt', () => {
+    for (const status of [400, 401, 403, 404, 422, 429, 499]) assert.equal(loginAttemptWasCounted(status), true, String(status));
+    for (const status of [200, 201, 204, 302, 399, 500, 502, 503, 599]) assert.equal(loginAttemptWasCounted(status), false, String(status));
+  });
+
+  test('a burst of refreshes (page reloads) does not block signing in from the same IP', async () => {
+    const { service } = stubAuthService();
+    const shared = client(routerApp(service));
+    for (let i = 0; i < LOGIN_RATE_LIMIT_MAX_FAILED_ATTEMPTS * 3; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      assert.equal((await shared.post('/api/auth/refresh', LOGOUT_BODY)).status, 200);
+    }
+    assert.equal((await shared.post('/api/auth/login', goodLogin)).status, 200);
+  });
+
+  test('REFRESH: exactly its limit is answered; the next is 429 RATE_LIMITED and never reaches the service', async () => {
+    const { service, calls } = stubAuthService();
+    const shared = client(routerApp(service));
+    for (let i = 1; i <= REFRESH_RATE_LIMIT_MAX_REQUESTS; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      assert.equal((await shared.post('/api/auth/refresh', LOGOUT_BODY)).status, 200, `refresh ${i} is within the limit`);
+    }
+    const blocked = await shared.post('/api/auth/refresh', LOGOUT_BODY);
+    assert.equal(blocked.status, 429);
+    assert.deepEqual(blocked.body, RATE_LIMITED);
+    assert.equal(calls.refresh.length, REFRESH_RATE_LIMIT_MAX_REQUESTS);
+  });
+
+  test('the budgets are independent: a locked-out login leaves refresh working, and the reverse', async () => {
+    const { service } = stubAuthService(wrongPassword());
+    const app = routerApp(service);
+    const a = client(app);
+    for (let i = 0; i <= LOGIN_RATE_LIMIT_MAX_FAILED_ATTEMPTS; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      await a.post('/api/auth/login', { username: 'x', password: 'y' });
+    }
+    assert.equal((await a.post('/api/auth/login', { username: 'x', password: 'y' })).status, 429);
+    assert.equal((await a.post('/api/auth/refresh', LOGOUT_BODY)).status, 200, 'refresh is unaffected by a login lock-out');
+
+    const b = client(app);
+    for (let i = 0; i <= REFRESH_RATE_LIMIT_MAX_REQUESTS; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      await b.post('/api/auth/refresh', LOGOUT_BODY);
+    }
+    assert.equal((await b.post('/api/auth/refresh', LOGOUT_BODY)).status, 429);
+    assert.equal((await b.post('/api/auth/login', goodLogin)).status, 401, 'login is still answered after refresh is exhausted');
+  });
+
+  test('PER CLIENT: a blocked IP does not block a different one', async () => {
+    const { service } = stubAuthService(wrongPassword());
+    const app = routerApp(service);
+    const noisy = client(app);
+    const quiet = client(app);
+    for (let i = 0; i <= LOGIN_RATE_LIMIT_MAX_FAILED_ATTEMPTS; i += 1) {
       // eslint-disable-next-line no-await-in-loop
       await noisy.post('/api/auth/login', { username: 'x', password: 'y' });
     }
@@ -286,7 +416,7 @@ describe('auth rate limiting', () => {
 
     assert.notEqual(noisy.ip, quiet.ip);
     assert.equal(noisyAgain.status, 429);
-    assert.equal(quietFirst.status, 200);
+    assert.equal(quietFirst.status, 401, 'answered by the route (wrong password), not rate limited');
   });
 });
 

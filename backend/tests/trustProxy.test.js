@@ -12,9 +12,9 @@
 import { test, describe, mock, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from '../src/app.js';
-import { AUTH_RATE_LIMIT_MAX_REQUESTS } from '../src/middleware/authRateLimiter.js';
+import { LOGIN_RATE_LIMIT_MAX_FAILED_ATTEMPTS } from '../src/middleware/authRateLimiter.js';
 
-const MAX = AUTH_RATE_LIMIT_MAX_REQUESTS;
+const MAX = LOGIN_RATE_LIMIT_MAX_FAILED_ATTEMPTS;
 const servers = [];
 let logged;
 
@@ -91,14 +91,11 @@ describe('TRUST_PROXY=1 (one proxy in front)', () => {
     assert.deepEqual(results.slice(MAX), [429, 429]);
   });
 
-  test('login and refresh share one budget per client, as before', async () => {
+  test('login and refresh have separate budgets per client (issue #45): a locked-out login does not block refresh', async () => {
     const { port } = start({ trustProxy: 1 });
-    const results = [];
-    for (let i = 0; i < MAX / 2 + 1; i += 1) {
-      results.push(await post(port, '203.0.113.150', 'login'));
-      results.push(await post(port, '203.0.113.150', 'refresh'));
-    }
-    assert.equal(results.filter((status) => status === 429).length, results.length - MAX);
+    for (let i = 0; i < MAX; i += 1) await post(port, '203.0.113.150', 'login');
+    assert.equal(await post(port, '203.0.113.150', 'login'), 429, 'the login budget is spent');
+    assert.equal(await post(port, '203.0.113.150', 'refresh'), 400, 'refresh is still answered by its route, not rate limited');
     assert.notEqual(await post(port, '203.0.113.151', 'refresh'), 429, 'another client can still refresh');
   });
 

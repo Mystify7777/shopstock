@@ -9,9 +9,9 @@ import { test, mock, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { createServerlessApp } from '../src/serverless.js';
-import { AUTH_RATE_LIMIT_MAX_REQUESTS } from '../src/middleware/authRateLimiter.js';
+import { LOGIN_RATE_LIMIT_MAX_FAILED_ATTEMPTS } from '../src/middleware/authRateLimiter.js';
 
-const MAX = AUTH_RATE_LIMIT_MAX_REQUESTS;
+const MAX = LOGIN_RATE_LIMIT_MAX_FAILED_ATTEMPTS;
 let server;
 let port;
 
