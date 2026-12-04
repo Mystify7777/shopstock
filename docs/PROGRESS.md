@@ -3531,6 +3531,45 @@ each needs an explicit decision.**
    frontend `.env.example` for `VITE_API_BASE_URL`, and the repo has no deployment
    or CI configuration.
 
+### Issue #41 — drain the sync queue after a local mutation
+
+**Problem.** `syncDrainer.drain()` was called only at authenticated startup, after a
+successful login, and on the browser's `online` event. Nothing called it after a
+local mutation, so a signed-in, online user's changes stayed in the queue ("Pending N
+changes waiting to sync") until the next reload or reconnect.
+
+**Fix.** `frontend/src/data/sync/syncMutationTrigger.js`, registered once in
+`main.jsx`: a Dexie `creating` hook on the `syncQueue` table that, once the row's
+transaction has committed, asks the drainer to run. Every repository queues its sync
+entries with `db.syncQueue.add` inside its own transaction, so one hook covers every
+mutation without touching a repository or service.
+
+- Drains only after the transaction **commits**; a rolled-back mutation never triggers one.
+- One transaction that queues several entries (a stock event queues two) requests one drain.
+- Skipped while the browser reports offline; the entry stays queued and the existing
+  `online` trigger drains it.
+- Drains never overlap. It closes one gap in the drainer's single-flight guard: an
+  entry committed in the last instant of a running drain is followed by one more pass,
+  bounded to 5 passes.
+- A drain stopped by a failure is **not** retried in a loop; the next mutation,
+  reconnect or startup retries.
+- Unchanged: the drain loop, FIFO order, retries, failure classification, idempotency,
+  authentication and the other triggers. Nothing is parallelized.
+
+**Verified.** Unit tests plus an end-to-end test (real services and repositories over
+fake-indexeddb, real drainer and executor, only `fetch` faked) for: online mutation
+drains by itself; several mutations drain in order; an offline mutation drains on
+reconnect; a closed tab's entry survives and startup drains it once; a transient or
+network failure leaves the entry recoverable; a permanent rejection is kept as failed.
+Frontend: 103 files, 2592 tests pass (owner-reported).
+
+**Not verified.** The behavior on the live deployment; a real offline session on a
+device. A drain whose request is rejected is not caught (`void run()`), the same as the
+`online` trigger.
+
+**Housekeeping.** The stale "Phase 6D-4 is deferred" comment in `main.jsx` was
+corrected: login-triggered sync is implemented in `LoginPage`.
+
 ## Phase 8 — Export + PWA polish + hardening — NOT STARTED
 
 > Candidate items surfaced during 7I. **Not scoped and not committed to;** listed
