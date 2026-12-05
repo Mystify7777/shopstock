@@ -215,6 +215,85 @@ export function createClassificationRepository(db) {
   }
 
   // -------------------------------------------------------------------------
+  // seedDefaults
+  // -------------------------------------------------------------------------
+
+  /**
+   * Add the starting lists ONCE, atomically.
+   *
+   * One Dexie transaction covers the four classification tables, syncQueue and
+   * settings. The "already seeded" flag is read INSIDE it, so two callers
+   * (two tabs, two startup paths) cannot both seed: IndexedDB runs overlapping
+   * read-write transactions one after the other, and the second one finds the
+   * flag set. The flag is written in the same transaction as the rows, so a
+   * failure at any write leaves no rows, no queue entries and no flag.
+   *
+   * Existing user data is preserved: a default whose name already exists for
+   * its type (ignoring case, surrounding spaces and extra spaces between words;
+   * archived rows included) or whose id
+   * is already taken is skipped, never overwritten. Once the flag is set the
+   * method does nothing, so a default the user later deletes does not return.
+   *
+   * @param {{ flagKey: string, records: Array<{ type: string, classification: object }> }} input
+   * @returns {Promise<{ seeded: boolean, added: number, skipped: number }>}
+   */
+  async function seedDefaults({ flagKey, records } = {}) {
+    if (typeof flagKey !== 'string' || flagKey.trim() === '') {
+      throw new InvalidClassificationError('seedDefaults requires a flagKey.');
+    }
+    if (!Array.isArray(records)) {
+      throw new InvalidClassificationError('seedDefaults requires a records array.');
+    }
+    // Validate every record before opening the transaction.
+    for (const record of records) {
+      tableFor(db, record?.type);
+      const c = record.classification;
+      if (c == null || typeof c !== 'object' || typeof c.id !== 'string' || typeof c.name !== 'string') {
+        throw new InvalidClassificationError('Each seed record needs a classification with an id and a name.');
+      }
+    }
+
+    // Same rule the search uses: ignore case, leading and trailing spaces, and extra
+    // spaces between words. "Personal  Care" matches "Personal Care"; "PersonalCare"
+    // is a different name.
+    const normalize = (name) => name.trim().replace(/\s+/g, ' ').toLowerCase();
+
+    return db.transaction(
+      'rw',
+      db.categories, db.locations, db.tags, db.units, db.syncQueue, db.settings,
+      async () => {
+        const flag = await db.settings.get(flagKey);
+        if (flag?.value === true) return { seeded: false, added: 0, skipped: 0 };
+
+        const namesByType = new Map();
+        let added = 0;
+        let skipped = 0;
+
+        for (const { type, classification } of records) {
+          const table = tableFor(db, type);
+          if (!namesByType.has(type)) {
+            const existing = await table.toArray();
+            namesByType.set(type, new Set(existing.map((row) => normalize(row.name))));
+          }
+          const names = namesByType.get(type);
+          const key = normalize(classification.name);
+          if (names.has(key) || (await table.get(classification.id)) !== undefined) {
+            skipped += 1;
+            continue;
+          }
+          await table.add(classification);
+          await db.syncQueue.add(buildSyncEntry(type, classification));
+          names.add(key);
+          added += 1;
+        }
+
+        await db.settings.put({ key: flagKey, value: true, updatedAt: timestampNow() });
+        return { seeded: true, added, skipped };
+      }
+    );
+  }
+
+  // -------------------------------------------------------------------------
   // update
   // -------------------------------------------------------------------------
 
@@ -270,5 +349,6 @@ export function createClassificationRepository(db) {
     list,
     create,
     update,
+    seedDefaults,
   };
 }

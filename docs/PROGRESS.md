@@ -3600,6 +3600,64 @@ behaviour is put back (one shared limiter; counting successes; both together). N
 changed and not verified: `TRUST_PROXY` on Vercel, and the limit being per instance on a
 serverless host (G7 in `ROLLOUT_READINESS.md`).
 
+### Sync drains are refused while signed out
+
+**Found while reviewing #33A slice 1** (a fresh install queues 23 starting-list entries before
+anyone has signed in). With no session, `performRefresh` returns quietly (no refresh token),
+`apiClient.request` retries without credentials, and the 401 that comes back reaches the
+classifier as an ordinary API rejection, which `syncFailureClassifier` treats as permanent
+(pinned by its own test). Result, reproduced with the real stack and only `fetch` faked: a
+drain with no session marked **all 23 entries `failed`**, and failed entries are never retried.
+The same would have happened to any queued entry on an `online` event or a mutation made
+while signed out.
+
+**Fix.** `createSyncDrainer` takes an optional `isSignedIn`. When it returns false, `drain()`
+returns `{ processed: 0, failed: 0, stopped: true, reason: 'signedOut' }` without touching the
+queue or the network. `main.jsx` supplies `authManager.getStatus() === AUTHENTICATED`. Entries
+stay `pending` and are delivered by the next drain made while signed in (startup after a
+restored session, or the login screen's drain). The classifier's decision that a 401 reaching
+it is permanent is unchanged, and `apiClient` is untouched. Omitting `isSignedIn` keeps the
+old behaviour, so existing drainer tests are unchanged.
+
+**Not covered:** a 401 that persists while the status is authenticated is still classified as
+before; this only closes the signed-out case.
+
+### #33A slice 1 — `settings` table and one-time default lists
+
+**Schema.** Dexie `version(2)` adds `settings` (key/value, device-local, not synced). It is
+separate from `session` on purpose: logout deletes only the session token row, so a
+settings row survives logout. No existing table changes. `schema.test.js` opens a real
+version(1) database (the fixture is the shipped version(1) exactly, and the test checks every
+table's indexes against it), seeds rows, upgrades, and asserts every row survives.
+
+**Seeding.** `classificationRepository.seedDefaults({ flagKey, records })` adds the starting
+lists once. One Dexie transaction covers the four classification tables, `syncQueue` and
+`settings`; the "already seeded" flag is read and written inside it, so the rows, their queue
+entries and the flag commit together or not at all, and a second caller (another tab or
+startup path) finds the flag set. Existing user data is preserved: a default whose name
+already exists for its list or whose id is taken is skipped. **Name rule:** ignore case,
+leading and trailing spaces, and extra spaces between words (the search's rule), so
+"Personal  Care" matches "Personal Care" while "PersonalCare" does not; archived records count.
+Once the flag is set nothing is re-created, so a deleted default stays deleted.
+
+**Defaults.** `domain/classification/defaultClassifications.js`: the PRD lists plus Pulses and
+Spices (categories); no default tags. Ids are fixed (`default-<list>-<slug>`) and permanent.
+`services/defaultClassificationSeeder.js` supplies them; `main.jsx` runs it once at start, in
+the background and not awaited. A failure leaves the flag unset so the next start retries.
+
+**Signed-out startup.** The 23 entries are queued before anyone signs in. Because drains are
+refused while signed out (see the entry above), they stay `pending`, nothing is sent, and the
+login screen's drain delivers all 23 in order once the user signs in
+(`seedStartupSync.integration.test.js`, real stack, only `fetch` faked). A control test shows
+that without the gate the same drain marks all 23 failed.
+
+**Verified.** Rollback tests at seven write boundaries, a real upgrade test, a same-connection
+concurrency test, and negative controls (flag read outside the transaction; flag written after
+it; the old name rule; a drifted version(1) fixture). **Limit:** the two-connection ("two
+tabs") test also passes when the flag is read outside the transaction, because fake-indexeddb
+does not interleave the two there; it proves no duplicates, not the isolation. Not verified: a
+real browser, a real second tab.
+
 ## Phase 8 — Export + PWA polish + hardening — NOT STARTED
 
 > Candidate items surfaced during 7I. **Not scoped and not committed to;** listed

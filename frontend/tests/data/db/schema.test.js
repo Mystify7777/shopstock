@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import Dexie from 'dexie';
 import { createDatabase, DB_NAME } from '../../../src/data/db/schema.js';
 
 // This is the harness test docs/ARCHITECTURE.md requires before Phase 2
@@ -8,7 +9,7 @@ import { createDatabase, DB_NAME } from '../../../src/data/db/schema.js';
 // same pattern — open old version, seed data, bump version, assert
 // migrated shape — so this file also establishes that pattern for reuse.
 
-describe('Dexie schema — version(1) opens correctly', () => {
+describe('Dexie schema — the current schema opens correctly', () => {
   let db;
 
   beforeEach(() => {
@@ -44,14 +45,15 @@ describe('Dexie schema — version(1) opens correctly', () => {
         'syncQueue',
         'tags',
         'units',
-        'session'
+        'session',
+        'settings'
       ].sort()
     );
   });
 
-  it('is version 1', async () => {
+  it('is version 2 (version 1 plus the settings table)', async () => {
     await db.open();
-    expect(db.verno).toBe(1);
+    expect(db.verno).toBe(2);
   });
 });
 
@@ -223,5 +225,73 @@ describe('Dexie schema — clean isolation between test runs', () => {
     expect(count).toBe(0);
     db.close();
     await db.delete();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// version(1) -> version(2): the first real upgrade, using the pattern this file
+// describes: open the OLD schema, seed data, open the NEW schema, assert.
+// ---------------------------------------------------------------------------
+
+describe('Dexie schema — upgrading a version(1) database to version(2)', () => {
+  // The version(1) stores exactly as shipped. Frozen here on purpose: it is the
+  // starting point of the upgrade, and must not follow later edits to schema.js.
+  const V1_STORES = {
+    products: 'id, name, categoryId, archived, updatedAt',
+    stockEvents: 'id, productId, recordedAt, reversalOf',
+    productChangeEvents: 'id, productId, timestamp',
+    categories: 'id, archived',
+    locations: 'id, archived',
+    tags: 'id, archived',
+    units: 'id, archived',
+    photos: 'id',
+    syncQueue: '++localId, entityType, entityId, status, createdAt',
+    session: 'key'
+  };
+
+  let upgraded;
+
+  afterEach(async () => {
+    if (upgraded?.isOpen()) upgraded.close();
+    await new Dexie(DB_NAME).delete();
+  });
+
+  it('keeps every existing row, adds an empty settings table, and ends at version 2', async () => {
+    const old = new Dexie(DB_NAME);
+    old.version(1).stores(V1_STORES);
+    await old.open();
+    await old.products.add({ id: 'p1', name: 'Parle-G', quantity: 3, archived: false, updatedAt: '2026-01-01T00:00:00.000Z', categoryId: 'c1' });
+    await old.categories.add({ id: 'c1', name: 'Snacks', archived: false, isDefault: false });
+    await old.syncQueue.add({ entityType: 'product', entityId: 'p1', status: 'pending', createdAt: '2026-01-01T00:00:00.000Z' });
+    await old.session.put({ key: 'refreshToken', value: 'opaque' });
+    old.close();
+
+    upgraded = createDatabase();
+    await upgraded.open();
+
+    expect(upgraded.verno).toBe(2);
+    expect((await upgraded.products.get('p1')).name).toBe('Parle-G');
+    expect((await upgraded.categories.get('c1')).name).toBe('Snacks');
+    expect(await upgraded.syncQueue.count()).toBe(1);
+    expect((await upgraded.session.get('refreshToken')).value).toBe('opaque');
+    expect(await upgraded.settings.count()).toBe(0);
+    // The fixture IS the shipped version(1): after the upgrade every table still has
+    // exactly the indexes the fixture declares (a drifted fixture would show here).
+    for (const [table, spec] of Object.entries(V1_STORES)) {
+      const declared = spec.split(',').slice(1).map((part) => part.trim().replace(/^[&*]/, '')).sort();
+      const actual = upgraded.table(table).schema.indexes.map((index) => index.name).sort();
+      expect(actual, `indexes of ${table}`).toEqual(declared);
+    }
+    await upgraded.settings.put({ key: 'k', value: true });
+    expect((await upgraded.settings.get('k')).value).toBe(true);
+  });
+
+  it('a settings row survives clearing the session table (logout deletes only its own row)', async () => {
+    upgraded = createDatabase();
+    await upgraded.open();
+    await upgraded.settings.put({ key: 'classificationDefaultsSeeded', value: true });
+    await upgraded.session.put({ key: 'refreshToken', value: 'opaque' });
+    await upgraded.session.delete('refreshToken');
+    expect((await upgraded.settings.get('classificationDefaultsSeeded')).value).toBe(true);
   });
 });

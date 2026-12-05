@@ -36,10 +36,13 @@ import { SYNC_ACTION, classifySyncOutcome } from './syncFailureClassifier.js';
  * @param {{
  *   syncQueueLifecycle: ReturnType<import('./syncQueueLifecycle.js').createSyncQueueLifecycle>,
  *   syncEntryExecutor: ReturnType<import('./syncEntryExecutor.js').createSyncEntryExecutor>,
+ *   isSignedIn?: () => boolean,
  * }} deps
+ *   isSignedIn: when supplied and it returns false, drain() does not touch the
+ *   queue or the network (see drain()). Omitted means "always drain".
  * @returns {{ drain: () => Promise<DrainResult> }}
  */
-export function createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor }) {
+export function createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor, isSignedIn }) {
   if (!syncQueueLifecycle || !syncEntryExecutor) {
     throw new TypeError('createSyncDrainer requires { syncQueueLifecycle, syncEntryExecutor }.');
   }
@@ -118,6 +121,17 @@ export function createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor }) {
    * @returns {Promise<DrainResult>}
    */
   function drain() {
+    // Signed out: there is nothing a request could achieve, and sending one is
+    // harmful. With no session apiClient's 401 recovery has no refresh token to
+    // use, so the request is retried without credentials and the 401 that comes
+    // back is classified as a permanent rejection of the ENTRY: every queued
+    // entry would be marked 'failed', and failed entries are never retried.
+    // Entries are left exactly as they are ('pending'), and the next drain that
+    // runs while signed in (startup after a restored session, or the login
+    // screen's drain) delivers them. A drain already in flight is joined as usual.
+    if (!inFlightDrain && isSignedIn && !isSignedIn()) {
+      return Promise.resolve({ processed: 0, failed: 0, stopped: true, reason: 'signedOut' });
+    }
     if (!inFlightDrain) {
       inFlightDrain = runDrain().finally(() => {
         inFlightDrain = null;

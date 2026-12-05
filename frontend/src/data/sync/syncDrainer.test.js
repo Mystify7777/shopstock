@@ -461,3 +461,47 @@ describe('syncDrainer', () => {
     });
   });
 });
+
+describe('syncDrainer: signed-out gate (isSignedIn)', () => {
+  const stubs = () => ({
+    syncQueueLifecycle: {
+      recoverStaleProcessingEntries: vi.fn().mockResolvedValue(undefined),
+      claimNextPending: vi.fn().mockResolvedValue(null),
+      markSucceeded: vi.fn(),
+      markFailed: vi.fn()
+    },
+    syncEntryExecutor: { executeSyncEntry: vi.fn() }
+  });
+
+  it('signed out: touches neither the queue nor the network, and says why it stopped', async () => {
+    const deps = stubs();
+    const drainer = createSyncDrainer({ ...deps, isSignedIn: () => false });
+    expect(await drainer.drain()).toEqual({ processed: 0, failed: 0, stopped: true, reason: 'signedOut' });
+    expect(deps.syncQueueLifecycle.recoverStaleProcessingEntries).not.toHaveBeenCalled();
+    expect(deps.syncQueueLifecycle.claimNextPending).not.toHaveBeenCalled();
+    expect(deps.syncEntryExecutor.executeSyncEntry).not.toHaveBeenCalled();
+  });
+
+  it('signed in: drains as usual', async () => {
+    const deps = stubs();
+    const drainer = createSyncDrainer({ ...deps, isSignedIn: () => true });
+    expect(await drainer.drain()).toEqual({ processed: 0, failed: 0, stopped: false, reason: null });
+    expect(deps.syncQueueLifecycle.recoverStaleProcessingEntries).toHaveBeenCalledTimes(1);
+  });
+
+  it('is asked every time: signing in between two calls changes the answer', async () => {
+    const deps = stubs();
+    let signedIn = false;
+    const drainer = createSyncDrainer({ ...deps, isSignedIn: () => signedIn });
+    expect((await drainer.drain()).stopped).toBe(true);
+    signedIn = true;
+    expect((await drainer.drain()).stopped).toBe(false);
+  });
+
+  it('omitted: behaves exactly as before (always drains)', async () => {
+    const deps = stubs();
+    const drainer = createSyncDrainer(deps);
+    expect((await drainer.drain()).stopped).toBe(false);
+    expect(deps.syncQueueLifecycle.claimNextPending).toHaveBeenCalled();
+  });
+});

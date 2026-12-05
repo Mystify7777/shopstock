@@ -474,6 +474,10 @@ the very first Dexie store definition:
 
 - Every schema change is a new `db.version(n)` block, never an edit to an
   existing `version()` call. `version(1)` above is permanent once shipped.
+  `version(2)` (#33A) only adds the `settings` table (device-local key/value rows,
+  not synced, kept apart from `session` so a row survives logout). It changes no
+  existing row, so it has no `.upgrade()`; `schema.test.js` proves a version(1)
+  database upgrades with every row intact.
 - Each version bump that changes stored shape (not just adding an index)
   includes an `.upgrade(tx => ...)` migration function, even if that
   function currently does nothing but exists as a placeholder — this keeps

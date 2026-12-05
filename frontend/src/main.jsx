@@ -7,10 +7,11 @@ import { createClassificationRepository } from './data/repositories/classificati
 import { createStockEventRepository } from './data/repositories/stockEventRepository.js';
 import { createProductService } from './services/productService.js';
 import { createStockEventService } from './services/stockEventService.js';
+import { createDefaultClassificationSeeder } from './services/defaultClassificationSeeder.js';
 import { createClassificationService } from './services/classificationService.js';
 import { createSessionStore } from './auth/sessionStore.js';
 import { createAuthClient } from './auth/authClient.js';
-import { createAuthManager } from './auth/authManager.js';
+import { createAuthManager, AUTH_STATUS } from './auth/authManager.js';
 import { createApiClient } from './auth/apiClient.js';
 import { createSyncQueueLifecycle } from './data/sync/syncQueueLifecycle.js';
 import { createSyncEntryExecutor } from './data/sync/syncEntryExecutor.js';
@@ -47,7 +48,7 @@ import './styles/product-form.css';
 //           -> createApiClient({ authManager, baseUrl })
 //             -> createSyncQueueLifecycle(db)
 //               -> createSyncEntryExecutor({ apiClient })
-//                 -> createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor })
+//                 -> createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor, isSignedIn })
 //                   -> React application (via AppProvider)
 //
 // Dependency direction for the auth chain specifically (locked, Phase
@@ -81,6 +82,15 @@ const productService = createProductService(productRepository, classificationRep
 const stockEventService = createStockEventService(stockEventRepository, productRepository);
 const classificationService = createClassificationService(classificationRepository, productService);
 
+// #33A: the starting lists (units, categories, locations) are added once, in the
+// background, and never again (a flag in the settings table). Not awaited: the
+// first screen must not wait on it, and a failure leaves the flag unset so the
+// next start tries again. Its queue entries wait while signed out and drain once
+// signed in (the drainer refuses to run without a session).
+void createDefaultClassificationSeeder(classificationRepository)
+  .seedIfNeeded()
+  .catch((error) => console.error('Could not set up the starting lists.', error));
+
 const sessionStore = createSessionStore(db);
 const authClient = createAuthClient(API_BASE_URL);
 const authManager = createAuthManager({ sessionStore, authClient });
@@ -88,7 +98,14 @@ const apiClient = createApiClient({ authManager, baseUrl: API_BASE_URL });
 
 const syncQueueLifecycle = createSyncQueueLifecycle(db);
 const syncEntryExecutor = createSyncEntryExecutor({ apiClient });
-const syncDrainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+// Every drain (startup, login, reconnect, after a mutation) is refused while
+// signed out, so entries queued before the first sign-in (the starting lists)
+// wait instead of being marked permanently failed. See syncDrainer.js.
+const syncDrainer = createSyncDrainer({
+  syncQueueLifecycle,
+  syncEntryExecutor,
+  isSignedIn: () => authManager.getStatus() === AUTH_STATUS.AUTHENTICATED
+});
 // Phase 7G: read-only view of the queue for the sync status indicator. It
 // observes only -- it never drains, retries or changes queue rows.
 const syncStatus = createSyncStatusObserver(db);

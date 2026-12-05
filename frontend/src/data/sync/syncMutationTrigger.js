@@ -30,9 +30,10 @@
 //   - background sync. A closed tab cannot run JavaScript; its queue survives in
 //     IndexedDB and the next startup drains it, as before.
 //
-// Like the 'online' trigger, it does not gate on auth state: if the session is not
-// ready, apiClient's existing 401-recovery already decides what happens, and the
-// drainer stops cleanly.
+// Like the 'online' trigger, it does not check auth state itself. The drainer does:
+// while signed out, drain() returns at once with reason 'signedOut' and leaves every
+// entry pending (syncDrainer.js), so a mutation made before the first sign-in waits
+// for the login screen's or startup's drain instead of being marked failed.
 //
 // The single-flight gap this closes. drain() called while a drain is running
 // returns that same drain. If the running drain has already seen an empty queue and

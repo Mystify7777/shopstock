@@ -61,5 +61,17 @@ export function createDatabase() {
     session: 'key' // single-row trusted-device token
   });
 
+  // ---------------------------------------------------------------------
+  // version(2)  (#33A)
+  // ---------------------------------------------------------------------
+  // Adds `settings`: small device-local key/value rows, keyed by `key`
+  // (e.g. the flag recording that the starting lists were seeded once).
+  // Deliberately SEPARATE from `session`, which holds the auth token and is
+  // cleared on logout; a settings row must survive logout. Settings rows are
+  // not synced. No existing table changes, so there is no .upgrade().
+  db.version(2).stores({
+    settings: 'key'
+  });
+
   return db;
 }
