@@ -505,3 +505,67 @@ describe('syncDrainer: signed-out gate (isSignedIn)', () => {
     expect(deps.syncQueueLifecycle.claimNextPending).toHaveBeenCalled();
   });
 });
+
+describe('syncDrainer: cross-tab exclusivity (runExclusive)', () => {
+  const stubs = () => ({
+    syncQueueLifecycle: {
+      recoverStaleProcessingEntries: vi.fn().mockResolvedValue(undefined),
+      claimNextPending: vi.fn().mockResolvedValue(null),
+      markSucceeded: vi.fn(),
+      markFailed: vi.fn()
+    },
+    syncEntryExecutor: { executeSyncEntry: vi.fn() }
+  });
+
+  it('runs the drain inside runExclusive and returns its result', async () => {
+    const deps = stubs();
+    const runExclusive = vi.fn((task) => task());
+    const drainer = createSyncDrainer({ ...deps, runExclusive });
+    expect(await drainer.drain()).toEqual({ processed: 0, failed: 0, stopped: false, reason: null });
+    expect(runExclusive).toHaveBeenCalledTimes(1);
+  });
+
+  it('two overlapping calls in one tab still share one drain, and take the lock once', async () => {
+    const deps = stubs();
+    const runExclusive = vi.fn((task) => task());
+    const drainer = createSyncDrainer({ ...deps, runExclusive });
+    const [a, b] = await Promise.all([drainer.drain(), drainer.drain()]);
+    expect(a).toBe(b);
+    expect(runExclusive).toHaveBeenCalledTimes(1);
+    expect(deps.syncQueueLifecycle.recoverStaleProcessingEntries).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not touch the queue while waiting for its turn', async () => {
+    const deps = stubs();
+    let start;
+    const turnComes = new Promise((resolve) => { start = resolve; });
+    const drainer = createSyncDrainer({ ...deps, runExclusive: (task) => turnComes.then(task) });
+    const pending = drainer.drain();
+    await Promise.resolve();
+    expect(deps.syncQueueLifecycle.recoverStaleProcessingEntries).not.toHaveBeenCalled();
+    start();
+    await pending;
+    expect(deps.syncQueueLifecycle.recoverStaleProcessingEntries).toHaveBeenCalledTimes(1);
+  });
+
+  it('signing out while waiting for the turn: the drain ends as signedOut without touching the queue', async () => {
+    const deps = stubs();
+    let signedIn = true;
+    let start;
+    const turnComes = new Promise((resolve) => { start = resolve; });
+    const drainer = createSyncDrainer({ ...deps, isSignedIn: () => signedIn, runExclusive: (task) => turnComes.then(task) });
+    const pending = drainer.drain();
+    signedIn = false;
+    start();
+    expect(await pending).toEqual({ processed: 0, failed: 0, stopped: true, reason: 'signedOut' });
+    expect(deps.syncQueueLifecycle.recoverStaleProcessingEntries).not.toHaveBeenCalled();
+  });
+
+  it('a failing exclusive wrapper does not wedge the drainer: the next call tries again', async () => {
+    const deps = stubs();
+    let calls = 0;
+    const drainer = createSyncDrainer({ ...deps, runExclusive: (task) => (calls++ === 0 ? Promise.reject(new Error('lock failed')) : task()) });
+    await expect(drainer.drain()).rejects.toThrow('lock failed');
+    expect((await drainer.drain()).stopped).toBe(false);
+  });
+});

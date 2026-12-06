@@ -167,6 +167,12 @@ function buildStockEventSyncEntry(event, appliedQuantity, expectedCurrentQuantit
  *   so server idempotency does not treat later mutations as retries of
  *   earlier ones)
  *
+ * The payload is `{ id, quantity }` only (#33A). A stock event changes nothing
+ * about the product except its quantity, which the sync layer strips (the server
+ * derives quantity from the stock event itself). Sending the whole product here
+ * would carry this device's possibly stale copy of every other field to the
+ * server, where the ones without a per-field timestamp are applied as-is.
+ *
  * See docs/ARCHITECTURE.md "entityId vs. clientId".
  */
 function buildProductSyncEntry(product, nextQuantity) {
@@ -175,7 +181,7 @@ function buildProductSyncEntry(product, nextQuantity) {
     operation: 'upsert',
     entityId: product.id,
     clientId: generateId(),
-    payload: { ...product, quantity: nextQuantity },
+    payload: { id: product.id, quantity: nextQuantity },
     attempts: 0,
     status: 'pending',
     createdAt: timestampNow(),

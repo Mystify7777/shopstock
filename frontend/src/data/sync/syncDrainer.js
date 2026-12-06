@@ -37,12 +37,15 @@ import { SYNC_ACTION, classifySyncOutcome } from './syncFailureClassifier.js';
  *   syncQueueLifecycle: ReturnType<import('./syncQueueLifecycle.js').createSyncQueueLifecycle>,
  *   syncEntryExecutor: ReturnType<import('./syncEntryExecutor.js').createSyncEntryExecutor>,
  *   isSignedIn?: () => boolean,
+ *   runExclusive?: (task: () => Promise<DrainResult>) => Promise<DrainResult>,
  * }} deps
  *   isSignedIn: when supplied and it returns false, drain() does not touch the
  *   queue or the network (see drain()). Omitted means "always drain".
+ *   runExclusive: when supplied, every drain runs inside it, so drains in different
+ *   tabs take turns (see drainLock.js). Omitted means "no cross-tab coordination".
  * @returns {{ drain: () => Promise<DrainResult> }}
  */
-export function createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor, isSignedIn }) {
+export function createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor, isSignedIn, runExclusive }) {
   if (!syncQueueLifecycle || !syncEntryExecutor) {
     throw new TypeError('createSyncDrainer requires { syncQueueLifecycle, syncEntryExecutor }.');
   }
@@ -120,6 +123,8 @@ export function createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor, isSig
    *
    * @returns {Promise<DrainResult>}
    */
+  const signedOutResult = () => ({ processed: 0, failed: 0, stopped: true, reason: 'signedOut' });
+
   function drain() {
     // Signed out: there is nothing a request could achieve, and sending one is
     // harmful. With no session apiClient's 401 recovery has no refresh token to
@@ -130,10 +135,13 @@ export function createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor, isSig
     // runs while signed in (startup after a restored session, or the login
     // screen's drain) delivers them. A drain already in flight is joined as usual.
     if (!inFlightDrain && isSignedIn && !isSignedIn()) {
-      return Promise.resolve({ processed: 0, failed: 0, stopped: true, reason: 'signedOut' });
+      return Promise.resolve(signedOutResult());
     }
     if (!inFlightDrain) {
-      inFlightDrain = runDrain().finally(() => {
+      // With runExclusive this may wait for another tab's drain. Sign-in state can
+      // change while waiting, so it is checked again once it is this drain's turn.
+      const turn = async () => (isSignedIn && !isSignedIn() ? signedOutResult() : runDrain());
+      inFlightDrain = (runExclusive ? runExclusive(turn) : turn()).finally(() => {
         inFlightDrain = null;
       });
     }

@@ -61,11 +61,52 @@ export function createSyncQueueLifecycle(db) {
    *   status: 'processing' in the database, though the returned object
    *   reflects that too), or null if no pending entry exists.
    */
+  /**
+   * Ids of products whose CREATE entry has failed permanently. The server does not
+   * have such a product, so every later entry about it (a product update, a stock
+   * event, a change event) would be rejected as "not found" and permanently failed
+   * too, losing history that is perfectly valid and could be delivered once the
+   * create goes through. Holding them back keeps them intact and in order.
+   *
+   * A create is recognised ONLY by the explicit `isCreate: true` that
+   * productRepository.create() puts on the entry. It is never inferred from the
+   * payload: before the sparse-payload change a product UPDATE was also queued as a
+   * full snapshot (with `createdAt`), so snapshot shape cannot tell the two apart.
+   * Entries queued before the marker existed have none and are therefore not held,
+   * whatever they look like. That is the conservative choice: it keeps their old
+   * behaviour (later entries are still attempted) rather than risk blocking a product
+   * indefinitely because a failed update was mistaken for a failed create.
+   *
+   * Only a failed CREATE blocks: a failed update or stock event leaves the product on
+   * the server, so later entries can still succeed.
+   */
+  async function productsWithFailedCreate() {
+    const failed = await db.syncQueue.where('status').equals('failed').toArray();
+    return new Set(
+      failed
+        .filter((entry) => entry.entityType === 'product' && entry.isCreate === true)
+        .map((entry) => entry.entityId)
+    );
+  }
+
+  /** The product an entry is about, or null for entries that belong to none. */
+  function productIdOf(entry) {
+    if (entry.entityType === 'product') return entry.entityId;
+    if (entry.entityType === 'stockEvent' || entry.entityType === 'productChangeEvent') {
+      return entry.payload?.productId ?? null;
+    }
+    return null;
+  }
+
   async function claimNextPending() {
     return db.transaction('rw', db.syncQueue, async () => {
+      // Entries that depend on a product whose create was permanently rejected are
+      // skipped (see productsWithFailedCreate). They stay 'pending', untouched.
+      const blocked = await productsWithFailedCreate();
       const entry = await db.syncQueue
         .where('status')
         .equals('pending')
+        .filter((candidate) => !blocked.has(productIdOf(candidate)))
         .first();
 
       if (!entry) {

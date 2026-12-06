@@ -280,3 +280,115 @@ describe('syncQueueLifecycle', () => {
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// Entries that depend on a product whose create was permanently rejected are held
+// back (left 'pending'), never sent to be rejected as "not found" themselves.
+// ---------------------------------------------------------------------------
+
+describe('syncQueueLifecycle: entries behind a failed product create', () => {
+  let db;
+  let lifecycle;
+
+  beforeEach(() => {
+    db = createDatabase();
+    lifecycle = createSyncQueueLifecycle(db);
+  });
+  afterEach(async () => {
+    if (db.isOpen()) db.close();
+    await db.delete();
+  });
+
+  const row = (overrides) => ({
+    operation: 'upsert', clientId: `c-${Math.random()}`, attempts: 0, status: 'pending',
+    createdAt: '2026-09-10T10:00:00.000Z', lastError: null, ...overrides
+  });
+  const productCreate = (id, status = 'pending') =>
+    db.syncQueue.add(row({ entityType: 'product', entityId: id, status, isCreate: true, payload: { id, name: 'X', createdAt: '2026-09-10T10:00:00.000Z', fieldMutations: {} } }));
+  const productUpdate = (id, status = 'pending') =>
+    db.syncQueue.add(row({ entityType: 'product', entityId: id, status, payload: { id, notes: 'n', fieldMutations: {} } }));
+  const stockEvent = (productId, status = 'pending') =>
+    db.syncQueue.add(row({ entityType: 'stockEvent', entityId: `e-${productId}-${Math.random()}`, status, payload: { productId, type: 'ADD', quantity: 1 } }));
+  const changeEvent = (productId) =>
+    db.syncQueue.add(row({ entityType: 'productChangeEvent', entityId: `ce-${Math.random()}`, payload: { productId, field: 'name' } }));
+  const claimedIds = async () => {
+    const out = [];
+    for (let entry = await lifecycle.claimNextPending(); entry; entry = await lifecycle.claimNextPending()) {
+      out.push(`${entry.entityType}:${entry.payload.productId ?? entry.entityId}`);
+    }
+    return out;
+  };
+
+  it('holds a failed create\'s product update, stock event and change event, and leaves them pending', async () => {
+    await productCreate('p1', 'failed');
+    await productUpdate('p1');
+    await stockEvent('p1');
+    await changeEvent('p1');
+    expect(await lifecycle.claimNextPending()).toBeNull();
+    const statuses = (await db.syncQueue.orderBy('localId').toArray()).map((r) => r.status);
+    expect(statuses).toEqual(['failed', 'pending', 'pending', 'pending']);
+  });
+
+  it('does not hold other products, or entries that belong to no product', async () => {
+    await productCreate('p1', 'failed');
+    await stockEvent('p1');
+    await productCreate('p2');
+    await stockEvent('p2');
+    await db.syncQueue.add(row({ entityType: 'category', entityId: 'cat-1', payload: { id: 'cat-1', name: 'Snacks' } }));
+    expect(await claimedIds()).toEqual(['product:p2', 'stockEvent:p2', 'category:cat-1']);
+  });
+
+  it('only a failed CREATE holds: a failed update or a failed stock event does not', async () => {
+    await productUpdate('p1', 'failed');
+    await stockEvent('p1', 'failed');
+    await stockEvent('p1');
+    await productUpdate('p1');
+    expect(await claimedIds()).toEqual(['stockEvent:p1', 'product:p1']);
+  });
+
+  it('once the create is pending again, everything for that product goes in the original order', async () => {
+    const createId = await productCreate('p1', 'failed');
+    await stockEvent('p1');
+    await productUpdate('p1');
+    expect(await lifecycle.claimNextPending()).toBeNull();
+
+    await db.syncQueue.update(createId, { status: 'pending', attempts: 0, lastError: null }); // what a retry will do
+    expect(await claimedIds()).toEqual(['product:p1', 'stockEvent:p1', 'product:p1']);
+  });
+
+  // Before the sparse-payload change a product UPDATE was queued as a full snapshot, so
+  // it carries `createdAt` and every other field, exactly like a create. Such an entry,
+  // queued by an older version, has no `isCreate` marker.
+  const legacyFullSnapshotUpdate = (id, status) =>
+    db.syncQueue.add(row({
+      entityType: 'product', entityId: id, status,
+      payload: { id, name: 'X', notes: 'older edit', createdAt: '2026-09-10T10:00:00.000Z', updatedAt: '2026-09-11T10:00:00.000Z', quantity: 3, fieldMutations: {} }
+    }));
+
+  it('a failed LEGACY full-snapshot product update (it has createdAt but no isCreate) is not mistaken for a create: later entries are not held', async () => {
+    await legacyFullSnapshotUpdate('p1', 'failed');
+    await stockEvent('p1');
+    await productUpdate('p1');
+    await changeEvent('p1');
+    expect(await claimedIds()).toEqual(['stockEvent:p1', 'product:p1', 'productChangeEvent:p1']);
+  });
+
+  it('a failed legacy entry that really was a create is not held either (conservative: only the explicit marker holds)', async () => {
+    await db.syncQueue.add(row({ entityType: 'product', entityId: 'p1', status: 'failed', payload: { id: 'p1', name: 'X', createdAt: '2026-09-10T10:00:00.000Z', fieldMutations: {} } }));
+    await stockEvent('p1');
+    expect(await claimedIds()).toEqual(['stockEvent:p1']);
+  });
+
+  it('the marker must be exactly true on a product entry: a marker on another entity type, or a truthy non-true value, does not hold', async () => {
+    await db.syncQueue.add(row({ entityType: 'category', entityId: 'p1', status: 'failed', isCreate: true, payload: { id: 'p1', name: 'X' } }));
+    await db.syncQueue.add(row({ entityType: 'product', entityId: 'p1', status: 'failed', isCreate: 'yes', payload: { id: 'p1', createdAt: 'x' } }));
+    await stockEvent('p1');
+    expect(await claimedIds()).toEqual(['stockEvent:p1']);
+  });
+
+  it('with no failed create the claim order is unchanged (oldest pending first)', async () => {
+    await productCreate('p1');
+    await stockEvent('p1');
+    expect(await claimedIds()).toEqual(['product:p1', 'stockEvent:p1']);
+  });
+});

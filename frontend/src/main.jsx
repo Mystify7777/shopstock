@@ -16,6 +16,7 @@ import { createApiClient } from './auth/apiClient.js';
 import { createSyncQueueLifecycle } from './data/sync/syncQueueLifecycle.js';
 import { createSyncEntryExecutor } from './data/sync/syncEntryExecutor.js';
 import { createSyncDrainer } from './data/sync/syncDrainer.js';
+import { createWebLocksRunExclusive } from './data/sync/drainLock.js';
 import { createSyncStatusObserver } from './data/sync/syncStatusObserver.js';
 import AppErrorBoundary from './components/AppErrorBoundary.jsx';
 import { triggerStartupSync, registerConnectivitySyncTrigger } from './data/sync/syncTriggers.js';
@@ -104,7 +105,9 @@ const syncEntryExecutor = createSyncEntryExecutor({ apiClient });
 const syncDrainer = createSyncDrainer({
   syncQueueLifecycle,
   syncEntryExecutor,
-  isSignedIn: () => authManager.getStatus() === AUTH_STATUS.AUTHENTICATED
+  isSignedIn: () => authManager.getStatus() === AUTH_STATUS.AUTHENTICATED,
+  // One drain at a time across tabs, so entries cannot be sent out of order.
+  runExclusive: createWebLocksRunExclusive()
 });
 // Phase 7G: read-only view of the queue for the sync status indicator. It
 // observes only -- it never drains, retries or changes queue rows.

@@ -3658,6 +3658,102 @@ tabs") test also passes when the flag is read outside the transaction, because f
 does not interleave the two there; it proves no duplicates, not the isolation. Not verified: a
 real browser, a real second tab.
 
+### #33A slice 2 — product updates send only what changed
+
+**Problem.** A queued product update carried a full snapshot (`{ ...product, fieldMutations }`),
+and a stock commit queued `{ ...product, quantity }`. The backend applies every field present
+in a payload, and only name, category, locations, tags, selling price and archived have a
+per-field timestamp; unit, the low-stock settings, margin, notes, photo and purchase date are
+applied as received, last arrival winning. So a device holding an older copy of a product
+overwrote another device's change to any of those fields whenever it synced anything about
+that product, including just adding stock.
+
+**Fix.**
+- `productRepository.update()` reads the row it is replacing inside its transaction and queues
+  `id`, `fieldMutations` and only the fields whose value differs from that row (never
+  `quantity`). The local row is still the whole product.
+- `stockEventRepository` queues `{ id, quantity }` for the product entry of a stock or
+  reversal commit (the sync layer strips `quantity`; the server derives it from the event).
+- A create still sends the whole product, as the server needs it to insert.
+- No backend change: the backend already leaves an absent field alone.
+
+**Verified.** `backend/tests/twoDeviceProductSync.test.js` drives two devices end to end: the
+real frontend services and repositories over separate IndexedDB databases, the real
+`createSyncRequest`, the real backend app and a real MongoDB. Scenarios: A changes category,
+stale B changes notes; A changes unit, stale B changes notes (both arrival orders);
+simultaneous changes to different untracked fields; a stale device adding stock; and the same
+field changed on both (later arrival wins, the unchanged contract). **Against the old code four
+of the six fail** (unit, the reverse order, simultaneous changes, stock add); the category
+case passes with the old code too, because category has a per-field timestamp. Payload-shape
+tests are in `productRepository.sparseSync.test.js`.
+
+**Existing test changed.** `syncEndToEnd.test.js` pinned the old behaviour: it asserted that a stock
+commit queues a stale full snapshot. It is now two tests: the backend still ignores a stale
+snapshot's tracked fields (defense in depth, with the old-shape entry queued by hand), and a
+stock commit now queues only `{ id, quantity }` and leaves a newer server price alone.
+
+**Quantity race (review finding).** `update()` compared the caller's quantity with a read taken
+before its transaction, so a stock event committed in another tab in between could be overwritten
+by the caller's older copy. Inside the transaction `update()` now stores the quantity that is
+there at that moment (the caller's object is stored and returned unchanged in the normal case).
+The regression test commits a stock event between the two reads; with the old write it fails.
+
+**A rejected product create (review finding).** Reproduced with the real stack: when the server
+permanently rejects a product's create and stock is added afterwards, the old code's full-snapshot
+product entry happened to insert the product, but the stock event, sent first, was rejected as
+"not found" and permanently failed; with sparse payloads nothing would have reached the server.
+In both cases the event was lost for good, because a failed entry can never be re-queued.
+Fix: `claimNextPending` skips entries that depend on a product whose **create** has failed
+(a product update, stock event or change event for it). They stay `pending`, intact and in order,
+and are not counted as failed. Only a failed create holds: a failed update or stock event does not,
+so those products keep syncing as before. A create is recognised ONLY by the explicit
+`isCreate: true` that `productRepository.create()` puts on its queue entry, never by payload
+shape: before the sparse-payload change a product update was also a full snapshot with `createdAt`,
+so shape cannot tell them apart. Entries queued before the marker existed have none and are never
+held, even if one was really a create (conservative: they keep their old behaviour). `syncEndToEnd.test.js` runs the whole
+case against the real backend: create rejected, stock and an edit added, nothing lost or failed
+but the create, then (simulating what a retry will do) the create is put back to pending and
+everything delivers in order. **Still open (#47):** nothing in the app can retry a failed entry
+yet, so until then the held entries wait; they are visible as pending and nothing is lost.
+
+**Notes.** The two-device test imports the frontend source from `../../frontend`, so it needs the
+frontend dependencies installed (CI installs both) and skips itself with a message when they
+are not. The #41 integration test's fake server now merges bodies as the real backend does.
+Not changed: the same field edited on two devices is still last arrival wins; resolving that
+needs inbound sync (#39). `update()` still replaces the whole local row, so a metadata edit made
+from an older copy can undo another tab's change to a different field locally; only quantity is
+protected.
+
+### Sync drains take turns across tabs
+
+**Found in review of #33A slice 2.** `syncDrainer`'s single-flight guard is a variable inside one
+tab. Two tabs (or a tab and the installed app) on the same IndexedDB could drain the queue at the
+same time. Claims are atomic, so no entry is claimed twice, but the order is not guaranteed: while
+tab A is sending a product's create, tab B can send that product's stock event, which the server
+rejects as "not found", and a permanent rejection is never retried. A reversal sent before the
+event it reverses fails the same way. Worse, every drain starts by resetting all `processing`
+entries to `pending`, including one another tab is sending at that moment, so B can send A's
+in-flight entry again. This predates the sparse-payload work. Reproduced: with two tabs and no
+coordination, B sent both the create and the stock event while A's send was still outstanding.
+
+**Fix.** `data/sync/drainLock.js` wraps a drain in the Web Locks API (`shopstock-sync-drain`):
+one holder at a time, queued first-come first-served, released automatically when the holder's
+page closes or crashes. `createSyncDrainer` takes an optional `runExclusive` and runs every drain
+inside it; `main.jsx` supplies the Web Locks wrapper. A second tab's drain waits, then finds
+whatever is left (usually nothing). An entry abandoned by a closed tab is reset and re-sent by
+the next holder, with nobody else sending meanwhile. The signed-in check is repeated once it is
+the drain's turn. Where `navigator.locks` is missing, `createWebLocksRunExclusive()` returns
+`undefined` and the drainer behaves exactly as before. The per-tab single-flight guard stays.
+
+**Verified.** `syncDrainer.twoTabs.integration.test.js` uses two real Dexie connections to one
+database, each with its own lifecycle and drainer, a stand-in executor that records send order,
+and a fake lock manager with the Web Locks semantics (one holder, FIFO, released when the holder
+goes away). With the lock, the second tab sends nothing while the create is in flight and the
+order is create then stock event; after the holder's page closes, the other tab delivers both in
+order. With the lock disabled both tests fail. **Not verified:** the real Web Locks API in a
+real browser, or two real tabs. That the fake matches the browser's behaviour is an assumption
+taken from the specification.
+
 ## Phase 8 — Export + PWA polish + hardening — NOT STARTED
 
 > Candidate items surfaced during 7I. **Not scoped and not committed to;** listed

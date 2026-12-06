@@ -34,7 +34,9 @@
 // backend. The queue entry itself is left completely untouched; this
 // module only ever reads it and returns a new body object.
 //
-//   product              queued payload includes `quantity`
+//   product              a create or a stock commit queues a payload that
+//                         includes `quantity`; an update does not (and sends
+//                         only the fields it changed, see productRepository.js)
 //                         wire body must NOT include it
 //                         (productService.js: assertNoQuantityInPayload)
 //

@@ -45,7 +45,7 @@ function composeApp(db, { isOnline = () => true, withMutationTrigger = true } = 
 }
 
 // A fake server. `behavior` decides each response; every request is recorded, and
-// what the server "stores" is the last body it accepted for each path.
+// what the server "stores" is the bodies it accepted for each path, merged.
 function fakeServer(behavior = () => 'ok') {
   const server = { seen: [], stored: new Map(), behavior };
   global.fetch = vi.fn(async (url, init) => {
@@ -56,7 +56,8 @@ function fakeServer(behavior = () => 'ok') {
     const outcome = await server.behavior({ path, body, index });
     if (outcome === 'network') throw new TypeError('Failed to fetch');
     if (outcome === 'ok') {
-      server.stored.set(path, body);
+      // Like the real backend, merge: a sparse body leaves the fields it omits alone.
+      server.stored.set(path, { ...(server.stored.get(path) ?? {}), ...body });
       return { ok: true, status: 200, json: () => Promise.resolve({ ok: true }) };
     }
     const status = outcome === 'bad' ? 400 : 503;

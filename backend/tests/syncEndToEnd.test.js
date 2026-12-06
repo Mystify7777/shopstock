@@ -23,6 +23,7 @@ import { Category } from '../src/models/classificationModel.js';
 
 import { createDatabase } from '../../frontend/src/data/db/schema.js';
 import { createProductRepository } from '../../frontend/src/data/repositories/productRepository.js';
+import { generateId } from '../../frontend/src/domain/shared/ids.js';
 import { createClassificationRepository } from '../../frontend/src/data/repositories/classificationRepository.js';
 import { createStockEventRepository } from '../../frontend/src/data/repositories/stockEventRepository.js';
 import { createProductService } from '../../frontend/src/services/productService.js';
@@ -202,33 +203,90 @@ describe('Phase 6G — real frontend sync chain against the real backend', () =>
     assert.equal(await db.syncQueue.count(), 0);
   });
 
+  // A product whose create the server rejected permanently is not on the server. Its
+  // later entries (stock, edits) must not be sent to be rejected as "not found" and
+  // permanently failed too: they are held back, intact and in order, and go through
+  // once the create does. (There is no retry button yet, #47; the test does what a
+  // retry will: puts the failed entry back to pending, after the cause is fixed.)
+  test('a rejected product create holds its later entries, loses nothing, and everything delivers in order once the create is retried', async () => {
+    const { product } = await productService.createProduct({ name: 'Parle-G' });
+    const create = (await db.syncQueue.toArray()).find((e) => e.entityType === 'product');
+    const goodPayload = create.payload;
+    await db.syncQueue.update(create.localId, { payload: { ...goodPayload, name: 123 } }); // the server will reject this
+
+    await stockService.addStock({ productId: product.id, quantity: 4 });
+    await productService.updateProduct(await db.products.get(product.id), { notes: 'edited later' });
+
+    const first = await drain();
+    assert.equal(first.result.failed, 1); // only the create itself
+    const rows = await db.syncQueue.orderBy('localId').toArray();
+    assert.deepEqual(rows.map((r) => [r.entityType, r.status]).slice(0, 1), [['product', 'failed']]);
+    assert.ok(rows.slice(1).every((r) => r.status === 'pending'), 'every later entry is still pending, none failed');
+    assert.equal(await Product.countDocuments({}), 0);
+    assert.equal(await StockEvent.countDocuments({}), 0);
+    assert.equal((await db.products.get(product.id)).quantity, 4); // local data intact
+
+    // The cause is fixed and the failed create is retried.
+    await db.syncQueue.update(create.localId, { payload: goodPayload, status: 'pending', attempts: 0, lastError: null });
+    const second = await drain();
+    assert.equal(second.result.failed, 0);
+    assert.equal(await db.syncQueue.count(), 0);
+
+    const remote = await Product.findById(product.id).lean();
+    assert.equal(remote.name, 'Parle-G');
+    assert.equal(remote.notes, 'edited later');
+    assert.equal(remote.quantity, 4);
+    assert.equal(await StockEvent.countDocuments({}), 1);
+  });
+
   // Phase 6G locked rule: on an existing Product a tracked field has no
-  // client authority without its fieldMutations entry. The client's Product
-  // sync entry legitimately carries the full (possibly stale) snapshot;
-  // the backend must preserve the newer LWW-protected server value.
-  test('a stale device\'s stock-commit Product upsert must not revert a newer LWW-protected sellingPrice', async () => {
+  // client authority without its fieldMutations entry. #33A: the client no longer
+  // SENDS a stale snapshot (see the next test), but the backend must still protect
+  // the newer LWW value if one arrives, from an older client, a replayed entry or a
+  // bug. So this builds the old full-snapshot entry by hand and queues it.
+  test('defense in depth: a stale FULL snapshot (as older clients sent) must not revert a newer LWW-protected sellingPrice', async () => {
     const { product } = await productService.createProduct({ name: 'Milk' });
     await drain();
-    // Newer price already on the server (another device, later timestamp).
     await Product.updateOne({ _id: product.id }, { $set: {
       sellingPrice: 65,
       'fieldTimestamps.sellingPrice': { timestamp: new Date('2099-01-01T00:00:00.000Z'), eventId: 'evt-newer' },
     } });
-    // This device (stale price = null) records a stock ADD -> Product upsert with no fieldMutations.
-    await stockService.addStock({ productId: product.id, quantity: 3 });
-    // The stale snapshot is genuinely on the wire: it carries the tracked
-    // fields, and NO fieldMutations for sellingPrice.
-    const productEntry = (await db.syncQueue.where('entityType').equals('product').toArray()).pop();
-    assert.equal(Object.hasOwn(productEntry.payload, 'sellingPrice'), true);
-    assert.equal(productEntry.payload.sellingPrice ?? null, null);
-    // A stock-commit Product entry carries no fieldMutations at all.
-    assert.equal(Object.hasOwn(productEntry.payload.fieldMutations ?? {}, 'sellingPrice'), false);
+    // The old shape: the whole stale product (sellingPrice null) and no fieldMutations for it.
+    await db.syncQueue.add({
+      entityType: 'product', operation: 'upsert', entityId: product.id, clientId: generateId(),
+      payload: { ...product, quantity: 3, fieldMutations: {} },
+      attempts: 0, status: 'pending', createdAt: new Date().toISOString(), lastError: null,
+    });
+    const entry = (await db.syncQueue.where('entityType').equals('product').toArray()).pop();
+    assert.equal(Object.hasOwn(entry.payload, 'sellingPrice'), true);
+    assert.equal(entry.payload.sellingPrice ?? null, null);
 
     const { result } = await drain();
     assert.equal(result.failed, 0); // the backend ACCEPTS the upsert...
 
     const remote = await Product.findById(product.id).lean();
     assert.equal(remote.sellingPrice, 65); // ...but the newer server value is preserved
+    assert.equal(remote.fieldTimestamps.sellingPrice.eventId, 'evt-newer');
+  });
+
+  // #33A: what a stock commit actually queues for the product is { id, quantity }, so
+  // a stale copy of its other fields never travels at all.
+  test('a stale device\'s stock commit queues no product fields beyond id and quantity, and leaves a newer sellingPrice alone', async () => {
+    const { product } = await productService.createProduct({ name: 'Milk' });
+    await drain();
+    await Product.updateOne({ _id: product.id }, { $set: {
+      sellingPrice: 65,
+      'fieldTimestamps.sellingPrice': { timestamp: new Date('2099-01-01T00:00:00.000Z'), eventId: 'evt-newer' },
+    } });
+    await stockService.addStock({ productId: product.id, quantity: 3 });
+    const productEntry = (await db.syncQueue.where('entityType').equals('product').toArray()).pop();
+    assert.deepEqual(productEntry.payload, { id: product.id, quantity: 3 });
+
+    const { result } = await drain();
+    assert.equal(result.failed, 0);
+
+    const remote = await Product.findById(product.id).lean();
+    assert.equal(remote.sellingPrice, 65);
     assert.equal(remote.fieldTimestamps.sellingPrice.eventId, 'evt-newer');
     assert.equal(remote.quantity, 3);
   });

@@ -68,6 +68,20 @@ export class UnrecognizedListOptionError extends Error {
 
 const RECOGNIZED_LIST_OPTIONS = new Set(['includeArchived']);
 
+// Values here are strings, numbers, booleans, null and arrays of strings, so a
+// JSON comparison is exact. (A missing field and an explicit null differ.)
+const sameValue = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+/** `id` plus every field of `next` whose value differs from `previous`, minus `quantity`. */
+function changedFields(previous, next) {
+  const changed = { id: next.id };
+  for (const [key, value] of Object.entries(next)) {
+    if (key === 'id' || key === 'quantity') continue;
+    if (!sameValue(previous[key], value)) changed[key] = value;
+  }
+  return changed;
+}
+
 /**
  * Build a syncQueue entry for a Product state upsert.
  *
@@ -95,11 +109,23 @@ const RECOGNIZED_LIST_OPTIONS = new Set(['includeArchived']);
  * (productService.js) is the sole authoritative use of this data --
  * see docs/ARCHITECTURE.md's Phase 6E entry for the full locked contract.
  *
+ * CHANGED FIELDS ONLY (#33A). When `previous` (the row being replaced) is given,
+ * the payload carries `id`, `fieldMutations` and only the fields whose value
+ * differs from `previous`. The backend applies a field that is present and
+ * leaves an absent one alone, so a field this mutation did not touch must not be
+ * sent: a device holding an older snapshot would otherwise overwrite another
+ * device's change to a field that has no per-field timestamp (unit, low-stock
+ * settings, margin, notes, photo, purchase date), last arrival winning. The
+ * local row stays the full product; only what is queued for the server is
+ * sparse. `quantity` is never sent (stock events own it). With no `previous`
+ * (a create) the full product is sent, as it must be.
+ *
  * @param {object} product
  * @param {object[]} [changeEvents] Already-constructed ProductChangeEvent
  *   objects for THIS mutation (zero or more). Read-only -- never mutated.
+ * @param {object|null} [previous] The stored row this mutation replaces.
  */
-function buildProductSyncEntry(product, changeEvents = []) {
+function buildProductSyncEntry(product, changeEvents = [], previous = null) {
   const fieldMutations = Object.fromEntries(
     changeEvents.map((event) => [
       event.field,
@@ -112,7 +138,9 @@ function buildProductSyncEntry(product, changeEvents = []) {
     operation: 'upsert',
     entityId: product.id,
     clientId: generateId(),       // fresh per mutation — never reuse product.id
-    payload: { ...product, fieldMutations },
+    payload: previous
+      ? { ...changedFields(previous, product), fieldMutations }
+      : { ...product, fieldMutations },
     attempts: 0,
     status: 'pending',
     createdAt: timestampNow(),
@@ -223,7 +251,9 @@ export function createProductRepository(db) {
   async function create(product) {
     await db.transaction('rw', db.products, db.syncQueue, async () => {
       await db.products.add(product);
-      await db.syncQueue.add(buildProductSyncEntry(product));
+      // `isCreate` is the explicit marker the sync queue uses to tell a create from an
+      // update (see syncQueueLifecycle.js). It is never inferred from the payload.
+      await db.syncQueue.add({ ...buildProductSyncEntry(product), isCreate: true });
     });
     return product;
   }
@@ -305,24 +335,35 @@ export function createProductRepository(db) {
     // Dexie silently allows writes to tables outside the transaction's scope,
     // which means those writes are NOT rolled back if the transaction aborts.
 
-    await db.transaction(
+    return db.transaction(
       'rw',
       db.products,
       db.productChangeEvents,
       db.syncQueue,
       async () => {
-        await db.products.put(product);
+        // Read the row being replaced inside the transaction, so the queued payload
+        // is the difference from exactly what is overwritten.
+        const previous = await db.products.get(product.id);
+        if (!previous) throw new ProductNotFoundError(product.id);
+
+        // A metadata update never writes quantity. The check above compared against a
+        // read taken BEFORE this transaction; a stock event committed in another tab
+        // since then has already moved the stored quantity, and writing the caller's
+        // (older) copy back would silently undo it. So the quantity stored right now
+        // is the one that stays.
+        // (Normally they are equal and the caller's object is stored and returned as is.)
+        const stored = previous.quantity === product.quantity ? product : { ...product, quantity: previous.quantity };
+        await db.products.put(stored);
 
         for (const event of changeEvents) {
           await db.productChangeEvents.add(event);
           await db.syncQueue.add(buildChangeEventSyncEntry(event));
         }
 
-        await db.syncQueue.add(buildProductSyncEntry(product, changeEvents));
+        await db.syncQueue.add(buildProductSyncEntry(stored, changeEvents, previous));
+        return stored;
       }
     );
-
-    return product;
   }
 
   // -------------------------------------------------------------------------
