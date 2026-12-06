@@ -178,6 +178,16 @@ export function createProductService(productRepository, classificationRepository
    *   If errors is non-empty, the product was NOT persisted.
    */
   async function createProductUseCase(input) {
+    // Same contract as updateProduct's locked fields: quantity is never set through a
+    // generic product call. A product's starting stock is an ADD stock event, created
+    // with the product by stockEventService.createProductWithOpeningStock().
+    if (input != null && typeof input === 'object' && Object.hasOwn(input, 'quantity')) {
+      throw new TypeError(
+        'quantity cannot be set through createProduct() — opening stock is an ADD stock event: ' +
+          'use stockEventService.createProductWithOpeningStock(). See docs/ARCHITECTURE.md, ' +
+          '"Product.quantity — materialized state."'
+      );
+    }
     const { product, errors } = createProduct(input);
 
     if (errors.length > 0) {

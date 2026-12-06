@@ -203,6 +203,66 @@ describe('Phase 6G — real frontend sync chain against the real backend', () =>
     assert.equal(await db.syncQueue.count(), 0);
   });
 
+  // #33A: a product created together with its opening stock is one local transaction
+  // that queues the product's create and then the stock event. Through the real drainer
+  // and backend, both arrive in that order and the server's quantity is the event's.
+  test('a product created with opening stock syncs in one drain, and later stock on top of it stays consistent', async () => {
+    const { product, event, errors } = await stockService.createProductWithOpeningStock({
+      fields: { name: 'Parle-G', notes: 'Best seller', sellingPrice: 10 },
+      openingStock: { quantity: 24, costPerUnit: 8.5, purchaseDate: '2026-12-04' }
+    });
+    assert.deepEqual(errors, []);
+    const queued = await db.syncQueue.orderBy('localId').toArray();
+    assert.deepEqual(queued.map((e) => e.entityType), ['product', 'stockEvent']);
+
+    const first = await drain();
+    assert.equal(first.result.failed, 0);
+    assert.equal(await db.syncQueue.count(), 0);
+
+    const remote = await Product.findById(product.id).lean();
+    assert.equal(remote.name, 'Parle-G');
+    assert.equal(remote.notes, 'Best seller');
+    assert.equal(remote.sellingPrice, 10);
+    assert.equal(remote.quantity, 24);
+    const remoteEvent = await StockEvent.findById(event.id).lean();
+    assert.equal(remoteEvent.type, 'ADD');
+    assert.equal(remoteEvent.costPerUnit, 8.5);
+    assert.equal(remoteEvent.purchaseDate, '2026-12-04');
+    assert.equal(remoteEvent.appliedQuantity, 24);
+
+    await stockService.addStock({ productId: product.id, quantity: 6 });
+    const second = await drain();
+    assert.equal(second.result.failed, 0);
+    assert.equal((await Product.findById(product.id).lean()).quantity, 30);
+  });
+
+  // The opening-stock path builds its create entry with the same marked builder, so a
+  // rejected create holds the opening stock event too instead of failing it.
+  test('a rejected create of a product with opening stock holds the stock event, and delivers both once the create is retried', async () => {
+    const { product } = await stockService.createProductWithOpeningStock({
+      fields: { name: 'Parle-G' },
+      openingStock: { quantity: 24 }
+    });
+    const create = (await db.syncQueue.toArray()).find((e) => e.entityType === 'product');
+    const goodPayload = create.payload;
+    await db.syncQueue.update(create.localId, { payload: { ...goodPayload, name: 123 } }); // the server will reject this
+
+    const first = await drain();
+    assert.equal(first.result.failed, 1);
+    const rows = await db.syncQueue.orderBy('localId').toArray();
+    assert.deepEqual(rows.map((r) => [r.entityType, r.status]), [['product', 'failed'], ['stockEvent', 'pending']]);
+    assert.equal(await Product.countDocuments({}), 0);
+    assert.equal(await StockEvent.countDocuments({}), 0);
+    assert.equal((await db.products.get(product.id)).quantity, 24); // local data intact
+
+    await db.syncQueue.update(create.localId, { payload: goodPayload, status: 'pending', attempts: 0, lastError: null });
+    const second = await drain();
+    assert.equal(second.result.failed, 0);
+    assert.equal(await db.syncQueue.count(), 0);
+    assert.equal((await Product.findById(product.id).lean()).quantity, 24);
+    assert.equal(await StockEvent.countDocuments({}), 1);
+  });
+
   // A product whose create the server rejected permanently is not on the server. Its
   // later entries (stock, edits) must not be sent to be rejected as "not found" and
   // permanently failed too: they are held back, intact and in order, and go through

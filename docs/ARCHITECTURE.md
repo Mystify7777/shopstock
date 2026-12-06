@@ -528,6 +528,15 @@ of a REMOVE built from a prior clamped `appliedQuantity` still carries the
 same requirement forward if it is later reversed again, per reversal.js's
 "reversals are themselves reversible" design).
 
+**Creating a product with opening stock (#33A)** has the same requirement:
+`stockEventRepository.createWithOpeningStock` writes the product row, the product's create
+queue entry, the ADD event row and the event's queue entry in ONE transaction, in that order
+(the server rejects a stock event for a product it does not have, and the queue is first in,
+first out). A product never carries a quantity of its own at creation: its starting quantity is
+the event's, applied through `applyStockEvent` like every other quantity, and
+`productService.createProduct` rejects a `quantity` outright. Repository tests fail each of the
+four writes in turn and assert nothing remains.
+
 ## MongoDB schema
 
 Mirrors the domain model closely. Single-tenant (one shop account), so no

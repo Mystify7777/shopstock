@@ -3754,6 +3754,35 @@ order. With the lock disabled both tests fail. **Not verified:** the real Web Lo
 real browser, or two real tabs. That the fake matches the browser's behaviour is an assumption
 taken from the specification.
 
+### #33A slice 3 — create a product together with its opening stock
+
+**What.** `stockEventService.createProductWithOpeningStock({ fields, openingStock })`, backed by
+`stockEventRepository.createWithOpeningStock`. Product and ADD event are validated together (any
+error means nothing is written), then one Dexie transaction writes the product row (quantity =
+the opening quantity), the product's create queue entry, the event row (with `appliedQuantity`)
+and the event's queue entry, in that order, so the queue sends the product before its stock
+event. Without `openingStock` it is an ordinary create. No comment is invented (stored `null`);
+a missing cost stays unknown. A product never takes its quantity from `fields`: both this method
+and `productService.createProduct` throw a `TypeError` for a `quantity` key (same style as
+`updateProduct`'s locked fields), and the repository refuses a new product that already has stock. The repository also derives the
+expected applied and resulting quantities itself with `applyStockEvent(0, event)` and rejects any
+other values, including ones that agree with each other but not with the event (5 and 5 for a
+24-unit event), so a product and its history can never contradict each other.
+
+**One definition of "a create".** `productRepository.buildProductCreateSyncEntry` builds the
+marked (`isCreate: true`) create entry and is used by both `create()` and the opening-stock
+path, so a rejected create holds the opening stock event too (see the failed-create hold above).
+
+**Verified.** Repository tests: the stored rows, the exact queue order and entries, decimal
+quantities, rollback when each of the four writes fails (and a later attempt succeeds), and each
+refusal. Service tests: real repositories, valid and invalid input, nothing written on error,
+the quantity guard. Real-backend tests (`syncEndToEnd.test.js`): the product and event sync in one
+drain, the server quantity matches, later stock stays consistent; and a rejected create holds the
+opening stock event and delivers both after a retry. Controls: queueing the event first fails the
+order tests and the end-to-end test; dropping the marker fails the marker and hold tests.
+
+**Not done here.** No screen uses it yet (the product form is the next slice).
+
 ## Phase 8 — Export + PWA polish + hardening — NOT STARTED
 
 > Candidate items surfaced during 7I. **Not scoped and not committed to;** listed

@@ -39,6 +39,8 @@
 //   "entityId vs. clientId"
 
 import { generateId } from '../../domain/shared/ids.js';
+import { applyStockEvent } from '../../domain/stock/applyStockEvent.js';
+import { buildProductCreateSyncEntry } from './productRepository.js';
 import { timestampNow } from '../../domain/shared/dates.js';
 
 // ---------------------------------------------------------------------------
@@ -63,6 +65,14 @@ export class ProductNotFoundError extends Error {
   constructor(id) {
     super(`Product not found: ${id}`);
     this.name = 'ProductNotFoundError';
+  }
+}
+
+export class ProductAlreadyExistsError extends Error {
+  constructor(productId) {
+    super(`A product with id "${productId}" already exists.`);
+    this.name = 'ProductAlreadyExistsError';
+    this.productId = productId;
   }
 }
 
@@ -265,6 +275,83 @@ export function createStockEventRepository(db) {
   // -------------------------------------------------------------------------
   // commit
   // -------------------------------------------------------------------------
+
+  /**
+   * Atomically create a NEW product together with its opening stock.
+   *
+   * One Dexie transaction writes, in this order: the product row (quantity = the
+   * opening quantity), the product's create queue entry, the ADD stock event row (with
+   * appliedQuantity), and the stock event's queue entry. They all succeed or none does,
+   * so there is never a product without the stock the user entered, or a stock event
+   * without its product. The product's entry is queued BEFORE the event's because the
+   * server rejects a stock event for a product it does not have; the queue is first in,
+   * first out.
+   *
+   * The product must be new and carry no quantity of its own: its starting quantity
+   * comes from the event, through applyStockEvent, like every other quantity.
+   *
+   * @param {object} params
+   * @param {object} params.product         A NEW product (from the domain factory), quantity 0
+   * @param {object} params.event           An ADD event for that product (from the factory)
+   * @param {number} params.appliedQuantity From applyStockEvent(0, event)
+   * @param {number} params.nextQuantity    From applyStockEvent(0, event)
+   * @returns {Promise<{ product: object, event: object }>} The persisted rows
+   */
+  async function createWithOpeningStock({ product, event, appliedQuantity, nextQuantity }) {
+    if (!product || typeof product !== 'object' || !product.id) {
+      throw new InvalidProductError('expected a non-null object with an id field');
+    }
+    if (product.quantity !== 0) {
+      throw new InvalidProductError('a new product must start with quantity 0; its opening stock comes from the event');
+    }
+    if (!event || typeof event !== 'object' || !event.id) {
+      throw new InvalidStockEventError('expected a non-null object with an id field');
+    }
+    if (event.type !== 'ADD') {
+      throw new InvalidStockEventError('opening stock must be an ADD event');
+    }
+    if (event.productId !== product.id) {
+      throw new InvalidStockEventError('the event is for a different product');
+    }
+    // The applied and resulting quantities are DERIVED from the event, never trusted
+    // from the caller: a product with no stock that receives this ADD event ends up
+    // with exactly what applyStockEvent says. Values that merely agree with each other
+    // (appliedQuantity 5, nextQuantity 5 for a 24-unit event) would store a product and
+    // a history that contradict each other, so they are rejected too.
+    let expected;
+    try {
+      expected = applyStockEvent(0, event);
+    } catch (error) {
+      throw new InvalidStockEventError(`the event cannot be applied to a new product: ${error.message}`);
+    }
+    if (appliedQuantity !== expected.appliedQuantity || nextQuantity !== expected.nextQuantity) {
+      throw new InvalidStockEventError(
+        `the event adds ${event.quantity}, so the applied and resulting quantities must be ` +
+          `${expected.appliedQuantity} and ${expected.nextQuantity}, not ${appliedQuantity} and ${nextQuantity}`
+      );
+    }
+
+    return db.transaction(
+      'rw',
+      db.products,
+      db.stockEvents,
+      db.syncQueue,
+      async () => {
+        if (await db.products.get(product.id)) {
+          throw new ProductAlreadyExistsError(product.id);
+        }
+        const storedProduct = { ...product, quantity: nextQuantity };
+        const storedEvent = { ...event, appliedQuantity };
+
+        await db.products.add(storedProduct);
+        await db.syncQueue.add(buildProductCreateSyncEntry(storedProduct));
+        await db.stockEvents.add(storedEvent);
+        await db.syncQueue.add(buildStockEventSyncEntry(event, appliedQuantity, 0));
+
+        return { product: storedProduct, event: storedEvent };
+      }
+    );
+  }
 
   /**
    * Atomically commit a new stock event, update the product's materialized
@@ -500,6 +587,7 @@ export function createStockEventRepository(db) {
     getByProductId,
     listRecent,
     commit,
+    createWithOpeningStock,
     commitReversal,
   };
 }

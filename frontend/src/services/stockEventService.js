@@ -36,6 +36,7 @@
 //     return type has no room for a third "unknown" state, so a missing
 //     product must not be silently reported as "false, safe to proceed"
 
+import { createProduct } from '../domain/product/productFactory.js';
 import { createAddStockEvent, createRemoveStockEvent } from '../domain/stock/stockEventFactory.js';
 import { applyStockEvent, wouldOverRemove as domainWouldOverRemove } from '../domain/stock/applyStockEvent.js';
 import { createReversalEvent, canBeReversed } from '../domain/stock/reversal.js';
@@ -49,6 +50,56 @@ import { ProductNotFoundError } from '../data/repositories/productRepository.js'
  * @param {object} productRepository    Result of createProductRepository(db).
  */
 export function createStockEventService(stockEventRepository, productRepository) {
+
+  /**
+   * Create a product and, optionally, its opening stock, as one operation.
+   *
+   * With `openingStock` the product and its ADD stock event are validated together
+   * (no partial result: any error means nothing is written) and committed in one
+   * transaction, so the product, the stock event and both sync entries exist or none
+   * does. Without it this is an ordinary product create. The product never carries a
+   * quantity of its own; its starting stock is the event, applied like any other.
+   *
+   * @param {object} params
+   * @param {object} params.fields  Product fields (name, notes, categoryId, ...), NO quantity
+   * @param {{ quantity: number, costPerUnit?: number|null, purchaseDate?: string, comment?: string|null }|null} [params.openingStock]
+   * @returns {Promise<{ product: object|null, event: object|null, errors: string[] }>}
+   * @throws {TypeError} If `fields` contains a quantity.
+   */
+  async function createProductWithOpeningStock({ fields, openingStock = null } = {}) {
+    if (fields != null && typeof fields === 'object' && Object.hasOwn(fields, 'quantity')) {
+      throw new TypeError(
+        'quantity cannot be set through createProductWithOpeningStock() fields — pass it as openingStock.quantity.'
+      );
+    }
+
+    const { product, errors: productErrors } = createProduct(fields ?? {});
+
+    if (openingStock == null) {
+      if (productErrors.length > 0) return { product: null, event: null, errors: productErrors };
+      await productRepository.create(product);
+      return { product, event: null, errors: [] };
+    }
+
+    const { event, errors: eventErrors } = createAddStockEvent({
+      productId: product.id,
+      quantity: openingStock.quantity,
+      costPerUnit: openingStock.costPerUnit,
+      purchaseDate: openingStock.purchaseDate,
+      comment: openingStock.comment
+    });
+    const errors = [...productErrors, ...eventErrors];
+    if (errors.length > 0) return { product: null, event: null, errors };
+
+    const { nextQuantity, appliedQuantity } = applyStockEvent(0, event);
+    const persisted = await stockEventRepository.createWithOpeningStock({
+      product,
+      event,
+      appliedQuantity,
+      nextQuantity
+    });
+    return { product: persisted.product, event: persisted.event, errors: [] };
+  }
 
   /**
    * Return all stock events for a product, in recordedAt order.
@@ -309,6 +360,7 @@ export function createStockEventService(stockEventRepository, productRepository)
     getLatestKnownCost,
     wouldOverRemove,
     addStock,
+    createProductWithOpeningStock,
     removeStock,
     reverseEvent
   };

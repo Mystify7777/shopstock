@@ -68,6 +68,19 @@ export class UnrecognizedListOptionError extends Error {
 
 const RECOGNIZED_LIST_OPTIONS = new Set(['includeArchived']);
 
+/**
+ * The queue entry for a product's CREATE: the whole product, marked `isCreate: true`.
+ * The marker is how the sync queue tells a create from an update (see
+ * syncQueueLifecycle.js); it is never inferred from the payload. Everything that
+ * creates a product, including the opening-stock path in stockEventRepository, builds
+ * its entry here so the marker has one definition.
+ *
+ * @param {object} product
+ */
+export function buildProductCreateSyncEntry(product) {
+  return { ...buildProductSyncEntry(product), isCreate: true };
+}
+
 // Values here are strings, numbers, booleans, null and arrays of strings, so a
 // JSON comparison is exact. (A missing field and an explicit null differ.)
 const sameValue = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -251,9 +264,7 @@ export function createProductRepository(db) {
   async function create(product) {
     await db.transaction('rw', db.products, db.syncQueue, async () => {
       await db.products.add(product);
-      // `isCreate` is the explicit marker the sync queue uses to tell a create from an
-      // update (see syncQueueLifecycle.js). It is never inferred from the payload.
-      await db.syncQueue.add({ ...buildProductSyncEntry(product), isCreate: true });
+      await db.syncQueue.add(buildProductCreateSyncEntry(product));
     });
     return product;
   }
