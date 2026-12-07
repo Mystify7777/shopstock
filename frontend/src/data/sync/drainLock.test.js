@@ -3,7 +3,14 @@ import { createWebLocksRunExclusive, DRAIN_LOCK_NAME } from './drainLock.js';
 
 describe('createWebLocksRunExclusive', () => {
   it('returns undefined where the Web Locks API is missing, so the drainer behaves as before', () => {
-    expect(createWebLocksRunExclusive(undefined)).toBeUndefined();
+    vi.stubGlobal('navigator', {});
+
+    try {
+      expect(createWebLocksRunExclusive()).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
     expect(createWebLocksRunExclusive({})).toBeUndefined();
     expect(createWebLocksRunExclusive({ request: 'nope' })).toBeUndefined();
   });
