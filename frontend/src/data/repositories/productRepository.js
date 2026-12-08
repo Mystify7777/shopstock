@@ -356,23 +356,88 @@ export function createProductRepository(db) {
         // is the difference from exactly what is overwritten.
         const previous = await db.products.get(product.id);
         if (!previous) throw new ProductNotFoundError(product.id);
+        return writeProductUpdate(previous, product, changeEvents);
+      }
+    );
+  }
 
-        // A metadata update never writes quantity. The check above compared against a
-        // read taken BEFORE this transaction; a stock event committed in another tab
-        // since then has already moved the stored quantity, and writing the caller's
-        // (older) copy back would silently undo it. So the quantity stored right now
-        // is the one that stays.
-        // (Normally they are equal and the caller's object is stored and returned as is.)
-        const stored = previous.quantity === product.quantity ? product : { ...product, quantity: previous.quantity };
-        await db.products.put(stored);
+  /**
+   * Write a product update, its change events and their queue entries. MUST run
+   * inside a transaction that covers products, productChangeEvents and syncQueue.
+   *
+   * A metadata update never writes quantity. A stock event committed since the caller
+   * read its copy has already moved the stored quantity, and writing the caller's older
+   * copy back would silently undo it, so the quantity stored right now is the one that
+   * stays. (Normally they are equal and the caller's object is stored and returned as is.)
+   */
+  async function writeProductUpdate(previous, product, changeEvents) {
+    const stored = previous.quantity === product.quantity ? product : { ...product, quantity: previous.quantity };
+    await db.products.put(stored);
 
+    for (const event of changeEvents) {
+      await db.productChangeEvents.add(event);
+      await db.syncQueue.add(buildChangeEventSyncEntry(event));
+    }
+
+    await db.syncQueue.add(buildProductSyncEntry(stored, changeEvents, previous));
+    return stored;
+  }
+
+  /**
+   * Update a product by working out the new version FROM THE ROW AS IT IS STORED, all
+   * inside one transaction: read the latest row, let `compute` produce the new version
+   * and its change events from it, and write them. Nothing can change the product
+   * between the read and the write, because Dexie runs overlapping read-write
+   * transactions one after the other. So two edits to different fields, from two tabs
+   * or two quick saves, both survive: each one is computed from the result of the
+   * previous, instead of both starting from the same older copy and the second
+   * overwriting the first.
+   *
+   * `compute` runs inside the transaction and must be SYNCHRONOUS (awaiting anything
+   * that is not a Dexie call would end the transaction). It is given the stored product
+   * and returns `{ product, changeEvents }` to write, or null/undefined to write nothing.
+   *
+   * @param {string} productId
+   * @param {(current: object) => ({ product: object, changeEvents?: object[] } | null | undefined)} compute
+   * @returns {Promise<{ written: boolean, product: object }>} The stored product (the
+   *   current one when nothing was written).
+   * @throws {ProductNotFoundError} If the product does not exist.
+   */
+  async function updateLatest(productId, compute) {
+    if (typeof compute !== 'function') {
+      throw new TypeError('updateLatest requires a compute function.');
+    }
+
+    return db.transaction(
+      'rw',
+      db.products,
+      db.productChangeEvents,
+      db.syncQueue,
+      async () => {
+        const previous = await db.products.get(productId);
+        if (!previous) throw new ProductNotFoundError(productId);
+
+        const outcome = compute(previous);
+        if (outcome != null && typeof outcome.then === 'function') {
+          throw new TypeError('updateLatest: compute must be synchronous; an async compute would end the transaction.');
+        }
+        if (outcome == null) return { written: false, product: previous };
+
+        const { product, changeEvents = [] } = outcome;
+        if (product == null || typeof product !== 'object' || product.id !== productId) {
+          throw new InvalidChangeEventsError('compute must return a product with the same id');
+        }
+        if (!Array.isArray(changeEvents)) {
+          throw new InvalidChangeEventsError(`expected an array, got ${typeof changeEvents}`);
+        }
         for (const event of changeEvents) {
-          await db.productChangeEvents.add(event);
-          await db.syncQueue.add(buildChangeEventSyncEntry(event));
+          if (event == null || event.productId !== productId) {
+            throw new InvalidChangeEventsError('every change event must be for this product');
+          }
         }
 
-        await db.syncQueue.add(buildProductSyncEntry(stored, changeEvents, previous));
-        return stored;
+        const stored = await writeProductUpdate(previous, product, changeEvents);
+        return { written: true, product: stored };
       }
     );
   }
@@ -385,6 +450,7 @@ export function createProductRepository(db) {
     getById,
     list,
     create,
-    update
+    update,
+    updateLatest
   };
 }

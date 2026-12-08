@@ -53,6 +53,21 @@ function hasPhoto(photoRef) {
  * @param {{ name?: string, photoRef?: string }} product
  * @returns {boolean}
  */
+/**
+ * The user-facing messages for the product fields the form edits. One source, so the
+ * domain's validation and the form's per-field validation can never word the same
+ * problem two ways.
+ */
+export const PRODUCT_MESSAGES = Object.freeze({
+  needsNameOrPhoto: 'Product needs a name or photo.',
+  sellingPriceNumber: 'Selling price must be a number.',
+  sellingPriceNegative: 'Selling price cannot be negative.',
+  marginNumber: 'Margin must be a number.',
+  marginTooHigh: 'Margin must be below 100%.',
+  thresholdNumber: 'Low-stock threshold must be a number.',
+  thresholdNegative: 'Low-stock threshold cannot be negative.'
+});
+
 export function hasValidIdentity(product) {
   if (!product || typeof product !== 'object') {
     return false;
@@ -90,7 +105,7 @@ export function validateProduct(product) {
   }
 
   if (!hasValidIdentity(product)) {
-    errors.push('Product needs a name or photo.');
+    errors.push(PRODUCT_MESSAGES.needsNameOrPhoto);
   }
 
   if (product.quantity !== undefined) {
@@ -106,9 +121,17 @@ export function validateProduct(product) {
       typeof product.lowStockThreshold !== 'number' ||
       !Number.isFinite(product.lowStockThreshold)
     ) {
-      errors.push('Low-stock threshold must be a number.');
+      errors.push(PRODUCT_MESSAGES.thresholdNumber);
     } else if (product.lowStockThreshold < 0) {
-      errors.push('Low-stock threshold cannot be negative.');
+      errors.push(PRODUCT_MESSAGES.thresholdNegative);
+    }
+  }
+
+  if (product.sellingPrice !== undefined && product.sellingPrice !== null) {
+    if (typeof product.sellingPrice !== 'number' || !Number.isFinite(product.sellingPrice)) {
+      errors.push(PRODUCT_MESSAGES.sellingPriceNumber);
+    } else if (product.sellingPrice < 0) {
+      errors.push(PRODUCT_MESSAGES.sellingPriceNegative);
     }
   }
 
@@ -117,7 +140,11 @@ export function validateProduct(product) {
       typeof product.marginOverride !== 'number' ||
       !Number.isFinite(product.marginOverride)
     ) {
-      errors.push('Margin must be a number.');
+      errors.push(PRODUCT_MESSAGES.marginNumber);
+    } else if (product.marginOverride >= 100) {
+      // A margin of 100% or more has no finite selling price to suggest. A NEGATIVE
+      // margin stays allowed: selling below cost (a loss-leader) is a legitimate choice.
+      errors.push(PRODUCT_MESSAGES.marginTooHigh);
     }
   }
 

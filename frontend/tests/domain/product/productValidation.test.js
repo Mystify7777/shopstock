@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { createProduct } from '../../../src/domain/product/productFactory.js';
 import {
   hasValidIdentity,
   validateProduct,
@@ -169,5 +170,38 @@ describe('isProductValid', () => {
 
   it('is false for an invalid product', () => {
     expect(isProductValid({ quantity: -1 })).toBe(false);
+  });
+});
+
+describe('validateProduct: selling price and margin (#33A)', () => {
+  const errorsFor = (fields) => validateProduct({ name: 'Parle-G', ...fields });
+
+  it('a selling price must be a finite number, not negative; null, absent and zero are fine', () => {
+    expect(errorsFor({ sellingPrice: null })).toEqual([]);
+    expect(errorsFor({})).toEqual([]);
+    expect(errorsFor({ sellingPrice: 0 })).toEqual([]);
+    expect(errorsFor({ sellingPrice: 10.5 })).toEqual([]);
+    expect(errorsFor({ sellingPrice: -0.01 })).toEqual(['Selling price cannot be negative.']);
+    for (const bad of ['10', NaN, Infinity, {}, true]) {
+      expect(errorsFor({ sellingPrice: bad })).toEqual(['Selling price must be a number.']);
+    }
+  });
+
+  it('a margin must be a number below 100; negative stays allowed (a loss-leader)', () => {
+    expect(errorsFor({ marginOverride: 0 })).toEqual([]);
+    expect(errorsFor({ marginOverride: 99.99 })).toEqual([]);
+    expect(errorsFor({ marginOverride: null })).toEqual([]);
+    expect(errorsFor({ marginOverride: -1 })).toEqual([]);
+    expect(errorsFor({ marginOverride: -50 })).toEqual([]);
+    expect(errorsFor({ marginOverride: 100 })).toEqual(['Margin must be below 100%.']);
+    expect(errorsFor({ marginOverride: 250 })).toEqual(['Margin must be below 100%.']);
+    for (const bad of ['20', NaN, Infinity]) {
+      expect(errorsFor({ marginOverride: bad })).toEqual(['Margin must be a number.']);
+    }
+  });
+
+  it('both rules apply to a product built by the factory, so a bad price or margin cannot be created', () => {
+    expect(createProduct({ name: 'X', sellingPrice: -5 }).errors).toEqual(['Selling price cannot be negative.']);
+    expect(createProduct({ name: 'X', marginOverride: 100 }).errors).toEqual(['Margin must be below 100%.']);
   });
 });

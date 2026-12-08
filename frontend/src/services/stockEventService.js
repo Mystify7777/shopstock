@@ -40,7 +40,7 @@ import { createProduct } from '../domain/product/productFactory.js';
 import { createAddStockEvent, createRemoveStockEvent } from '../domain/stock/stockEventFactory.js';
 import { applyStockEvent, wouldOverRemove as domainWouldOverRemove } from '../domain/stock/applyStockEvent.js';
 import { createReversalEvent, canBeReversed } from '../domain/stock/reversal.js';
-import { calculateCostProjection } from '../domain/pricing/costCalculations.js';
+import { calculateCostProjection, classifyCostCoverage } from '../domain/pricing/costCalculations.js';
 import { ProductNotFoundError } from '../data/repositories/productRepository.js';
 
 /**
@@ -127,6 +127,22 @@ export function createStockEventService(stockEventRepository, productRepository)
     const events = await stockEventRepository.getByProductId(productId);
     const { latestCost } = calculateCostProjection(events);
     return latestCost;
+  }
+
+  /**
+   * What is known about a product's cost, from its stock history: the latest cost, the
+   * average over the units that HAVE a recorded cost, how many units that covers out of
+   * all units added, and which of three coverage states that is ('complete', 'partial',
+   * 'none'). The average is never a figure for the whole stock unless coverage is
+   * 'complete'; an estimate for the rest is the caller's to label as one.
+   *
+   * @param {string} productId
+   * @returns {Promise<{ latestCost: number|null, averageKnownCost: number|null, knownCostQuantity: number, totalQuantity: number, coverage: 'complete'|'partial'|'none' }>}
+   */
+  async function getCostSummary(productId) {
+    const events = await stockEventRepository.getByProductId(productId);
+    const projection = calculateCostProjection(events);
+    return { ...projection, coverage: classifyCostCoverage(projection) };
   }
 
   /**
@@ -361,6 +377,7 @@ export function createStockEventService(stockEventRepository, productRepository)
     wouldOverRemove,
     addStock,
     createProductWithOpeningStock,
+    getCostSummary,
     removeStock,
     reverseEvent
   };

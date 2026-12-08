@@ -170,6 +170,45 @@ export function calculateCostProjection(stockEvents) {
  *   The result of calculateCostProjection().
  * @returns {boolean}
  */
+// Quantities are decimals added in separate sums, so two sums of the same units can
+// differ by floating-point noise (0.1 + 0.2 is not 0.3). The two counts are therefore
+// compared at a FIXED precision, a millionth of a unit, which is far finer than any real
+// quantity (a gram is a thousandth of a kilogram) and, unlike a tolerance that grows with
+// the total, can never swallow a real unit: at a billion units a shortfall of half a unit
+// is still a shortfall.
+const QUANTITY_PRECISION = 1e6;
+const toPrecision = (quantity) => Math.round(quantity * QUANTITY_PRECISION) / QUANTITY_PRECISION;
+
+/**
+ * How much of a product's stock has a recorded cost, in the three states a screen
+ * must not blur together:
+ *
+ *   'complete'  every unit added has a recorded cost
+ *   'partial'   some do and some do not: the average describes only the units with a cost
+ *   'none'      no unit has a recorded cost (including a product that has had no stock)
+ *
+ * @param {{ knownCostQuantity: number, totalQuantity: number }|null|undefined} projection
+ * @returns {'complete'|'partial'|'none'}
+ */
+export function classifyCostCoverage(projection) {
+  if (!projection || typeof projection !== 'object') return 'none';
+  if (typeof projection.knownCostQuantity !== 'number' || typeof projection.totalQuantity !== 'number') return 'none';
+  if (!Number.isFinite(projection.knownCostQuantity) || !Number.isFinite(projection.totalQuantity)) return 'none';
+
+  const known = toPrecision(projection.knownCostQuantity);
+  const total = toPrecision(projection.totalQuantity);
+
+  // Counts that overflow when scaled, are not positive, or contradict each other (more
+  // units with a cost than units in total) are not evidence of anything. Say 'none'
+  // rather than claim that a cost covers some or all of the stock.
+  if (!Number.isFinite(known) || !Number.isFinite(total)) return 'none';
+  if (known <= 0 || total <= 0) return 'none';
+  if (known > total) return 'none';
+
+  return known < total ? 'partial' : 'complete';
+}
+
+
 export function isCostProjectionPartial(projection) {
   if (!projection || typeof projection !== 'object') {
     return false;

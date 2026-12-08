@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   calculateCostProjection,
+  classifyCostCoverage,
   isCostProjectionPartial,
   estimateCostForUnknownStock
 } from '../../../src/domain/pricing/costCalculations.js';
@@ -216,5 +217,116 @@ describe('estimateCostForUnknownStock — PRD §18 (explicitly labelled estimate
     const estimate = estimateCostForUnknownStock(projection);
     expect(typeof estimate).toBe('object');
     expect(estimate).toHaveProperty('isEstimate');
+  });
+});
+
+describe('classifyCostCoverage (#33A)', () => {
+  const coverage = (knownCostQuantity, totalQuantity) => classifyCostCoverage({ knownCostQuantity, totalQuantity });
+
+  it('complete: every unit added has a recorded cost', () => {
+    expect(coverage(24, 24)).toBe('complete');
+  });
+
+  it('partial: some units have a cost and some do not', () => {
+    expect(coverage(30, 35)).toBe('partial');
+  });
+
+  it('none: no unit has a cost, including a product that has had no stock', () => {
+    expect(coverage(0, 12)).toBe('none');
+    expect(coverage(0, 0)).toBe('none');
+  });
+
+  it('none for a missing or malformed projection', () => {
+    for (const bad of [null, undefined, 5, 'x']) expect(classifyCostCoverage(bad)).toBe('none');
+  });
+
+  describe('invalid or inconsistent counts are not evidence of coverage', () => {
+    it.each([
+      ['NaN known', NaN, 10],
+      ['NaN total', 5, NaN],
+      ['infinite known', Infinity, Infinity],
+      ['infinite total', 5, Infinity],
+      ['negative known', -1, 10],
+      ['negative total', 5, -10],
+      ['zero total with a known count', 5, 0],
+      ['more units with a cost than units in total', 12, 10],
+      ['string counts', '5', '10'],
+      ['null counts', null, null],
+      ['undefined counts', undefined, undefined]
+    ])('%s: none', (_label, known, total) => {
+      expect(coverage(known, total)).toBe('none');
+    });
+
+    it('a projection missing one of the counts is none', () => {
+      expect(classifyCostCoverage({ knownCostQuantity: 5 })).toBe('none');
+      expect(classifyCostCoverage({ totalQuantity: 5 })).toBe('none');
+      expect(classifyCostCoverage({})).toBe('none');
+    });
+
+    it('decimal quantities work, and a rounding error between two sums of the same units is not a missing cost', () => {
+      expect(coverage(2.5, 2.5)).toBe('complete');
+      expect(coverage(2.5, 5)).toBe('partial');
+      expect(0.1 + 0.2).not.toBe(0.3); // the premise
+      expect(coverage(0.1 + 0.2, 0.3)).toBe('complete');
+      expect(coverage(0.3, 0.1 + 0.2)).toBe('complete');
+    });
+
+    describe('the allowance for floating-point noise is fixed, so it never hides real stock at any scale', () => {
+      it('a half-unit shortfall at a billion units is partial', () => {
+        expect(coverage(999999999.5, 1000000000)).toBe('partial');
+        expect(coverage(999999999, 1000000000)).toBe('partial');
+      });
+
+      it('more units with a cost than units in total is inconsistent at that scale too', () => {
+        expect(coverage(1000000000.5, 1000000000)).toBe('none');
+        expect(coverage(1000000001, 1000000000)).toBe('none');
+      });
+
+      it('equal counts at that scale are complete', () => {
+        expect(coverage(1000000000, 1000000000)).toBe('complete');
+        expect(coverage(123456789.25, 123456789.25)).toBe('complete');
+      });
+
+      it('floating-point noise from summing decimals is not a shortfall, at small and large scale', () => {
+        expect(coverage(0.1 + 0.2, 0.3)).toBe('complete');
+        expect(coverage(0.3, 0.1 + 0.2)).toBe('complete');
+        expect(coverage(1e6 * (0.1 + 0.2), 300000)).toBe('complete');
+        expect(coverage(300000, 1e6 * (0.1 + 0.2))).toBe('complete');
+        const summed = Array.from({ length: 1000 }, () => 0.1).reduce((a, b) => a + b, 0); // not exactly 100
+        expect(summed).not.toBe(100);
+        expect(coverage(summed, 100)).toBe('complete');
+        expect(coverage(100, summed)).toBe('complete');
+      });
+
+      it('a genuine small shortfall stays partial, down to a millionth of a unit', () => {
+        expect(coverage(0.001, 1)).toBe('partial');
+        expect(coverage(1000000000 - 0.000001, 1000000000)).toBe('partial');
+        expect(coverage(999999.999, 1000000)).toBe('partial');
+      });
+
+      it('counts too large to compare at that precision are not evidence: none', () => {
+        expect(coverage(1e305, 1e305)).toBe('none');
+      });
+    });
+
+    it('a real shortfall, however small a unit, is still partial', () => {
+      expect(coverage(9.99, 10)).toBe('partial');
+      expect(coverage(0.001, 1)).toBe('partial');
+    });
+  });
+
+  it('agrees with a real projection of stock events', () => {
+    expect(classifyCostCoverage(calculateCostProjection([
+      addEvent({ quantity: 20, costPerUnit: 50, recordedAt: '2026-01-01T00:00:00.000Z', purchaseDate: '2026-01-01' }),
+      addEvent({ quantity: 10, costPerUnit: 55, recordedAt: '2026-01-02T00:00:00.000Z', purchaseDate: '2026-01-02' })
+    ]))).toBe('complete');
+    expect(classifyCostCoverage(calculateCostProjection([
+      addEvent({ quantity: 20, costPerUnit: 50, recordedAt: '2026-01-01T00:00:00.000Z', purchaseDate: '2026-01-01' }),
+      addEvent({ quantity: 5, costPerUnit: null, recordedAt: '2026-01-02T00:00:00.000Z', purchaseDate: '2026-01-02' })
+    ]))).toBe('partial');
+    expect(classifyCostCoverage(calculateCostProjection([
+      addEvent({ quantity: 5, costPerUnit: null, recordedAt: '2026-01-02T00:00:00.000Z', purchaseDate: '2026-01-02' })
+    ]))).toBe('none');
+    expect(classifyCostCoverage(calculateCostProjection([]))).toBe('none');
   });
 });

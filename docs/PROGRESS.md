@@ -3783,6 +3783,72 @@ order tests and the end-to-end test; dropping the marker fails the marker and ho
 
 **Not done here.** No screen uses it yet (the product form is the next slice).
 
+### #33A slice 4a — the product form's rules and logic (no screen yet)
+
+**Domain rules.** `validateProduct` now checks `sellingPrice` (a finite number, not negative; null
+and 0 allowed) and caps `marginOverride` below 100 (a margin of 100% or more has no finite price to
+suggest). **A negative margin stays allowed:** an existing domain test deliberately pins that a
+loss-leader is a legitimate choice, so the "0 to under 100" range assumed in the plan was NOT applied;
+only the upper bound is new. The user-facing wording lives in one exported `PRODUCT_MESSAGES`, shared by
+the domain and the form model so the same problem is never worded two ways.
+
+**Cost coverage.** `classifyCostCoverage(projection)` returns `'complete'`, `'partial'` or `'none'`, and
+`stockEventService.getCostSummary(productId)` returns the cost projection plus that state. The average
+is over units WITH a recorded cost; it describes the whole stock only when coverage is `'complete'`.
+
+**Form model** (`domain/product/productFormModel.js`, pure). Parsing typed numbers (no thousands
+separators, no exponents); `formValuesFromProduct`; `validateFormValues` (per-field messages for create
+and edit, a cost with no quantity is an error rather than silently dropped); `buildCreateInput`
+(never a quantity in the fields, an unknown cost stays null); `buildEditPatch` (CHANGED FIELDS ONLY;
+lists compared by content, cleared values sent as null, stored ids that are in no list are kept);
+`computePricingView` (cost coverage, units without a cost, the latest cost offered only as an
+ESTIMATE for them, current margin from the recorded-cost average, a suggested price rounded to
+paise and always from the recorded-cost average, never from the estimate);
+`costSummaryFromOpeningStock` (the same lines on the create form before anything is saved).
+The suggested price uses the exact average (51.6667 / 0.8 = 64.58), not the rounded 51.67 shown on
+screen (which would give 64.59); the mockup's 64.59 was computed from the rounded figure.
+
+**Edits apply to the latest stored product.** `productService.applyProductEdit(productId, patch)`
+reads the product as stored now and applies the patch to it. A form is opened at one moment and
+saved at another; applying the patch to the screen's older copy failed outright when stock had moved
+in the meantime (found by a test: `update()` rightly refuses a stale quantity) and would otherwise
+write the old values of untouched fields back over newer ones. Change events record the real previous
+values, an empty patch writes nothing, and with the sparse sync payload only the changed fields are
+sent. **It is atomic.** Reading the latest product, applying the patch, building the change events and
+writing all happen inside one transaction (`productRepository.updateLatest(id, compute)`, whose
+`compute` runs synchronously inside it and shares its write path with `update()`), so two edits made at
+the same moment, from two tabs or two quick saves, are applied one after the other and both survive;
+an edit that reads first and writes later would let the second overwrite the first with a stale copy.
+The change events of two edits to one field chain (the second starts from where the first ended).
+
+**Hardening from review.** `parseNumberInput` rejects any value that converts to a non-finite number (a
+400-digit string matched the pattern and became Infinity); the pricing helpers refuse an infinite
+quantity, cost or price. `classifyCostCoverage` returns `'none'` for counts that are not finite
+numbers, are negative or zero, or contradict each other (more units with a cost than units in total),
+and compares the two counts at a FIXED precision of a millionth of a unit, so floating-point noise
+between two sums of the same decimals (`0.1 + 0.2` vs `0.3`) is not a missing cost. The allowance is
+fixed on purpose: a tolerance that grows with the total (1e-9 x total) would have hidden half a unit
+at a billion units. `computePricingView` validates its cost summary before using any field of it
+(recognised coverage; finite non-negative counts that do not contradict each other; a finite
+non-negative average and latest cost when a cost is claimed; stated coverage equal to what the counts
+say, for 'none' as well as the other two: both counts must be present, and a 'none' summary must have no
+costed unit, so 'none' with five units costed, or with a count missing, is rejected) and treats a malformed or self-contradictory one as no cost information at all: no average, no
+estimate, no margin, no suggestion.
+Lists of ids are compared as SETS (`['a','a']` and `['a','b']` have the same length and every member of
+one is in the other, yet differ) and a repeated id is never sent; a stored list that already holds a
+repeat and is shown once in the form is not treated as a change.
+
+**Verified.** Model unit tests (parsing, every validation rule, every field's patch, pricing states),
+drift guards that keep the form's messages identical to the domain's and the stock factory's,
+service tests for `getCostSummary`, and integration tests through the real services and
+repositories: a notes-only edit queues exactly `id, notes, updatedAt, fieldMutations` and nothing on
+the wire that could overwrite another field; opening and saving unchanged writes and queues nothing;
+another tab's change survives. With `buildEditPatch` returning a full object, 19 of these tests fail.
+Concurrency tests: three quick saves of different fields, two tabs saving at the same moment, a
+competing save started by Dexie's reading hook in the middle of an edit, chained change events for one
+field, and a failing edit beside a good one; the repository's `updateLatest` has rollback tests at all
+six write boundaries. With the old read-then-write implementation the four concurrency tests fail.
+
 ## Phase 8 — Export + PWA polish + hardening — NOT STARTED
 
 > Candidate items surfaced during 7I. **Not scoped and not committed to;** listed

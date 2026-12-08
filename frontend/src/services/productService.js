@@ -167,6 +167,45 @@ export function createProductService(productRepository, classificationRepository
   }
 
   /**
+   * Apply an edit (a patch of ONLY the fields the user changed) to the product as it is
+   * stored RIGHT NOW, not to a copy the screen has been holding.
+   *
+   * A form is opened at one moment and saved at a later one; in between, the stored
+   * product can move (stock added in another tab, another field edited). Applying the
+   * patch to the screen's old copy would either fail (its quantity is stale) or write
+   * the old values of fields the user never touched back over the newer ones. Applying
+   * it to the latest row changes only what the user changed, records change events
+   * against the real previous values, and, with the repository's own sparse sync
+   * payload, sends only those fields to the server.
+   *
+   * @param {string} productId
+   * @param {object} patch  Changed fields only. An empty patch writes nothing.
+   * @returns {Promise<{ product: object, errors: string[] }>}
+   * Atomic: reading the latest product, applying the patch, building the change events and
+   * writing them are one transaction, so two edits made at the same moment (two tabs, two
+   * quick saves) are applied one after the other and both survive.
+   *
+   * @throws {ProductNotFoundError} If the product no longer exists.
+   */
+  async function applyProductEditUseCase(productId, patch) {
+    // Everything between reading the latest product and writing it happens inside ONE
+    // repository transaction (updateLatest): the patch is applied to the row as it is at
+    // that instant, the change events are built from that same row, and both are written
+    // before anything else can touch the product.
+    let errors = [];
+    const { product } = await productRepository.updateLatest(productId, (current) => {
+      if (!patch || Object.keys(patch).length === 0) return null;
+      const result = updateProduct(current, patch);
+      if (result.errors.length > 0) {
+        errors = result.errors;
+        return null;
+      }
+      return { product: result.product, changeEvents: buildChangeEvents(current, result.product) };
+    });
+    return { product, errors };
+  }
+
+  /**
    * Construct and persist a new product.
    *
    * Product creation does not generate ProductChangeEvents in V1 -- see
@@ -417,6 +456,7 @@ export function createProductService(productRepository, classificationRepository
     getProduct,
     createProduct: createProductUseCase,
     updateProduct: updateProductUseCase,
+    applyProductEdit: applyProductEditUseCase,
     searchProducts: searchProductsUseCase
   };
 }
