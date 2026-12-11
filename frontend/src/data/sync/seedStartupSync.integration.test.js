@@ -98,7 +98,7 @@ describe('seeding while signed out', () => {
     const server = fakeServer();
     app = compose(db, { gated: false });
     await app.seeder.seedIfNeeded();
-    await settle();
+    await app.syncDrainer.drain();
     const statuses = (await db.syncQueue.toArray()).map((r) => r.status);
     expect(statuses).toEqual(Array(TOTAL).fill('failed')); // what the gate prevents
     expect(server.requests.length).toBeGreaterThan(0);

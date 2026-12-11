@@ -3849,6 +3849,58 @@ competing save started by Dexie's reading hook in the middle of an edit, chained
 field, and a failing edit beside a good one; the repository's `updateLatest` has rollback tests at all
 six write boundaries. With the old read-then-write implementation the four concurrency tests fail.
 
+### #33A slice 4b — the product form screen
+
+**What it is.** `ProductFormPage` is rebuilt around the 4a model: Name (required) and Notes, then
+"Where it fits" (category and unit selects, location and tag chips), then three collapsed optional
+sections: Opening stock (create only), Pricing, Low-stock alert. One column on a phone, two from 48rem,
+no fixed action bar, 44px targets, existing tokens. The page is an adapter: meaning, validation, the
+create input, the changed-fields patch and the pricing lines live in `productFormModel.js`.
+New pieces: `components/product-form/` (`TextField`, `FormSection`, `ClassificationFields`,
+`OpeningStockFields`, `PricingFields`, `LowStockFields`), `domain/shared/money.js` (rupee formatting).
+
+**What it calls.** Create: `stockEventService.createProductWithOpeningStock({ fields, openingStock })`
+(never a quantity in `fields`). Edit: `productService.applyProductEdit(product.id, patch)`, where
+`patch` is ONLY the fields the user changed, applied to the product as stored at that moment (atomic,
+see 4a); an empty patch writes nothing and goes to the detail page. Lists come from
+`classificationService.list(type, { includeArchived: true })`; edit also asks
+`stockEventService.getCostSummary(productId)` for the cost lines.
+
+**Decisions followed.** The create line is "Add a product to your stock." Locations and tags are chips
+plus a "+ Add" checkbox list of the remaining active records; creating a record is not done here. A
+stored archived choice stays visible labelled "(archived)", and an id with no record shows as "Removed
+<thing>", so nothing stored is dropped silently; archived records are never offered for new
+selections. Problems show twice: a summary notice at the top (kept) and a message at each field tied
+with `aria-invalid` and `aria-describedby`; a section with a problem opens itself and cannot be collapsed
+until the problem is fixed (the summary click is stopped and a stray toggle is put back, because React
+does not re-apply an unchanged `open` prop after the browser toggles it), and the summary is DERIVED
+from the fields' own problems plus any the service reported, so correcting a field removes its message
+from both places at once. The low-stock switch
+is independent of the number (both are saved as entered). Section headers carry words
+("Not set", "Added", "Off"), never an amount. Pricing wording keeps the 4a rules: an average is "the
+recorded-cost average" unless every unit has a cost, the latest cost for the rest is "only an estimate",
+no cost says so and offers no suggestion, and "Use ₹X" is the only thing that changes the selling price.
+
+**Existing tests changed, and why** (all in `ProductFormPage.test.jsx` unless noted). The harness now
+supplies one double as the three services; `createProduct` became `createProductWithOpeningStock`
+(called with `{ fields, openingStock }`) and `updateProduct` became `applyProductEdit` (called with the
+product id, not the loaded object). The tests whose behaviour genuinely changed, because the form now
+checks the entered values before calling any service: "shows the domain validation message, linked to
+the name input, and stays on the form" (create) and its edit twin; "whitespace-only name is sent
+trimmed..."; "clears a previous validation error when resubmitting"; "announces validation errors with a
+div alert...". They now assert the message at the top and at the Name field, and that no service is
+called. "never sends quantity or other fields, and passes the loaded snapshot" now asserts the id.
+Added: "a problem the service reports is shown in the summary...". In `ProductFormPage.r7a.test.jsx`:
+the harness, "several errors are several list items" (now types a name so the service reports them),
+the Name field's `aria-describedby` (help text and its own message), and "shows only the fields the
+product has today" (now lists the form's fields and asserts no photo, expiry or barcode control).
+Everything else in both files passes unchanged.
+
+**Verified.** 49 new page tests (`ProductFormPage.fields.test.jsx`), money tests, 12 CSS layout tests.
+Controls: sending the whole form instead of the changed fields fails 20 page tests; offering archived
+records fails 2; a literal pixel size fails the token test. **Not verified:** a real browser (layout,
+focus rings, contrast, enlarged text, soft keyboard), screen readers, long names on a real narrow screen.
+
 ## Phase 8 — Export + PWA polish + hardening — NOT STARTED
 
 > Candidate items surfaced during 7I. **Not scoped and not committed to;** listed

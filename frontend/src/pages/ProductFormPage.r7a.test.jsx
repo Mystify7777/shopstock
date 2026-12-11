@@ -1,9 +1,13 @@
 // Redesign R7a: the product form's errors are the shared danger notice, its
 // fieldset/legend grouping and ARIA wiring are intact, and its actions are one
 // primary Save plus a quiet Cancel link. Validation, saving, the unchanged-save
-// path and Cancel's destinations are pinned by ProductFormPage.test.jsx, which
-// passes unmodified. The Product Detail page's stock forms use the same shared
-// danger notice (R10 Phase 3 retired their old .form-errors look); that is
+// path and Cancel's destinations are pinned by ProductFormPage.test.jsx. (#33A:
+// the form grew from two fields to the full product form, so the calls it makes
+// changed: it saves through stockEventService.createProductWithOpeningStock and
+// productService.applyProductEdit, and it checks the entered values itself before
+// calling either. The tests below that depended on that are updated and named in
+// the change that did it.) The Product Detail page's stock forms use the same
+// shared danger notice (R10 Phase 3 retired their old .form-errors look); that is
 // checked here too, from the other side.
 
 import { describe, it, expect, vi } from 'vitest';
@@ -19,7 +23,7 @@ const INTERACTIVE = 'a, button, input, select, textarea, summary, [tabindex], [r
 
 function renderForm(productService, path = '/products/new') {
   return render(
-    <AppProvider services={{ productService }}>
+    <AppProvider services={{ productService, stockEventService: productService, classificationService: productService }}>
       <MemoryRouter initialEntries={[path]}>
         <Routes>
           <Route path="/products/new" element={<ProductFormPage />} />
@@ -31,11 +35,14 @@ function renderForm(productService, path = '/products/new') {
     </AppProvider>
   );
 }
+// One double for the three services the page uses (see ProductFormPage.test.jsx).
 const service = (over = {}) => ({
   listProducts: vi.fn(),
   getProduct: vi.fn().mockResolvedValue(EXISTING),
-  createProduct: vi.fn().mockResolvedValue({ errors: ['Product needs a name or photo.'] }),
-  updateProduct: vi.fn().mockResolvedValue({ product: EXISTING, errors: [] }),
+  createProductWithOpeningStock: vi.fn().mockResolvedValue({ product: { id: 'new' }, event: null, errors: [] }),
+  applyProductEdit: vi.fn().mockResolvedValue({ product: EXISTING, errors: [] }),
+  getCostSummary: vi.fn().mockResolvedValue({ latestCost: null, averageKnownCost: null, knownCostQuantity: 0, totalQuantity: 0, coverage: 'none' }),
+  list: vi.fn().mockResolvedValue([]),
   ...over
 });
 const submitEmpty = async (svc = service()) => {
@@ -56,15 +63,35 @@ describe('form errors are the shared danger notice', () => {
   });
 
   it('several errors are several list items, in order', async () => {
-    const { alert } = await submitEmpty(service({ createProduct: vi.fn().mockResolvedValue({ errors: ['One.', 'Two.'] }) }));
+    const svc = service({ createProductWithOpeningStock: vi.fn().mockResolvedValue({ product: null, event: null, errors: ['One.', 'Two.'] }) });
+    renderForm(svc);
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Soap' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    const alert = await screen.findByRole('alert');
     expect(within(alert).getAllByRole('listitem').map((li) => li.textContent)).toEqual(['One.', 'Two.']);
   });
 
-  it('keeps the wiring: the Name input is invalid and described by the help text and the alert', async () => {
+  it('the form\'s own checks give several list items too, in field order', async () => {
+    renderForm(service());
+    fireEvent.change(screen.getByLabelText('Selling price (optional)'), { target: { value: '-1' } });
+    fireEvent.change(screen.getByLabelText('Target margin % (optional)'), { target: { value: '120' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    const alert = await screen.findByRole('alert');
+    expect(within(alert).getAllByRole('listitem').map((li) => li.textContent)).toEqual([
+      'Product needs a name or photo.',
+      'Selling price cannot be negative.',
+      'Margin must be below 100%.'
+    ]);
+  });
+
+  it('keeps the wiring: the Name input is invalid and described by the help text and its own message, and the alert summarises', async () => {
     const { alert } = await submitEmpty();
     const name = screen.getByLabelText('Name');
     expect(name).toHaveAttribute('aria-invalid', 'true');
-    expect(name.getAttribute('aria-describedby').split(' ')).toEqual(['product-name-help', alert.id]);
+    // The summary is the alert at the top; the Name field's own message is tied to the input.
+    expect(alert).toHaveAttribute('id', 'product-form-errors');
+    expect(name.getAttribute('aria-describedby').split(' ')).toEqual(['product-name-help', 'product-name-error']);
+    expect(document.getElementById('product-name-error')).toHaveTextContent('Product needs a name or photo.');
     const notes = screen.getByLabelText('Notes (optional)');
     expect(notes).not.toHaveAttribute('aria-invalid');
     expect(notes.getAttribute('aria-describedby')).toBe('product-notes-help');
@@ -72,7 +99,7 @@ describe('form errors are the shared danger notice', () => {
 
   it('a save failure is the same notice (a paragraph alert), described by the Save button, with the values kept', async () => {
     const restore = captureConsoleError('Saving the product failed.');
-    const svc = service({ createProduct: vi.fn().mockRejectedValue(new Error('disk full')) });
+    const svc = service({ createProductWithOpeningStock: vi.fn().mockRejectedValue(new Error('disk full')) });
     renderForm(svc);
     fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Parle-G' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
@@ -126,12 +153,27 @@ describe('fieldset and legend semantics survive the visual change', () => {
     expect(within(group).getByLabelText('Notes (optional)')).toBeInTheDocument();
   });
 
-  it('shows only the fields the product has today: a name and notes, nothing for future fields', () => {
+  it('has the product form\'s fields and nothing for what is not built: no photo, no expiry, no quantity of its own', async () => {
     renderForm(service());
+    await screen.findByLabelText('Category (optional)'); // the lists have loaded
     const form = document.querySelector('form');
-    expect(form.querySelectorAll('input, textarea, select')).toHaveLength(2);
-    expect(form.querySelector('input[type="text"]')).toHaveAttribute('id', 'product-name');
-    expect(form.querySelector('textarea')).toHaveAttribute('id', 'product-notes');
+    const ids = [...form.querySelectorAll('input, textarea, select')].map((el) => el.id);
+    expect(ids).toEqual([
+      'product-name', 'product-notes', 'product-category', 'product-unit',
+      'opening-quantity', 'opening-cost', 'opening-purchase-date',
+      'product-selling-price', 'product-margin', 'product-low-stock', 'product-low-stock-off'
+    ]);
+    expect(form.querySelector('input[type="file"]')).toBeNull();
+    expect(form.innerHTML).not.toMatch(/expir|photo|barcode/i);
+  });
+
+  it('the optional parts start closed, so a basic product is a name and Save', () => {
+    renderForm(service());
+    const sections = [...document.querySelectorAll('details.product-form__section')];
+    expect(sections.map((d) => d.querySelector('summary .product-form__section-title').textContent)).toEqual([
+      'Opening stock (optional)', 'Pricing (optional)', 'Low-stock alert (optional)'
+    ]);
+    expect(sections.every((d) => !d.open)).toBe(true);
   });
 
   it('every control keeps its label and its help text', () => {

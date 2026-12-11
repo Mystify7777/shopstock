@@ -142,15 +142,29 @@ export function validateFormValues(values, { mode, hasPhoto = false } = {}) {
     }
   }
 
-  const order = [
-    'name', 'sellingPrice', 'marginOverride', 'lowStockThreshold',
-    'openingQuantity', 'openingCost', 'openingPurchaseDate'
-  ];
+  return { errors, messages: messagesInFieldOrder(errors) };
+}
+
+// The order the form shows its fields in, which is the order its problems are listed in.
+const FIELD_ORDER = [
+  'name', 'sellingPrice', 'marginOverride', 'lowStockThreshold',
+  'openingQuantity', 'openingCost', 'openingPurchaseDate'
+];
+
+/**
+ * The messages for a field-error map, each distinct message once, in the order the fields
+ * appear on the form. The summary at the top of the form is built from this, so it always
+ * says exactly what the fields still say.
+ *
+ * @param {Record<string, string>} errors  field name -> message
+ * @returns {string[]}
+ */
+export function messagesInFieldOrder(errors) {
   const messages = [];
-  for (const field of order) {
+  for (const field of FIELD_ORDER) {
     if (errors[field] && !messages.includes(errors[field])) messages.push(errors[field]);
   }
-  return { errors, messages };
+  return messages;
 }
 
 // ---------------------------------------------------------------------------

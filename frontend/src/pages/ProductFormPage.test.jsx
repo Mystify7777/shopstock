@@ -5,15 +5,24 @@ import ProductFormPage from './ProductFormPage.jsx';
 import { AppProvider } from '../contexts/AppContext.jsx';
 import { captureConsoleError } from '../../tests/helpers/captureConsoleError.js';
 
-// productService is mocked here -- the real service -> repository -> Dexie
-// path is already covered by src/services/productService.test.js.
+// The services are mocked here -- the real service -> repository -> Dexie path is covered
+// by the service and repository tests (productService, stockEventService,
+// productFormModel.integration). One double stands in for the three services the page
+// uses, each of them reached through AppContext:
+//   productService          getProduct, applyProductEdit
+//   stockEventService       createProductWithOpeningStock, getCostSummary
+//   classificationService   list
+
+const NO_COST = { latestCost: null, averageKnownCost: null, knownCostQuantity: 0, totalQuantity: 0, coverage: 'none' };
 
 function makeMockService(overrides = {}) {
   return {
     listProducts: vi.fn(),
     getProduct: vi.fn(),
-    createProduct: vi.fn(),
-    updateProduct: vi.fn(),
+    createProductWithOpeningStock: vi.fn(),
+    applyProductEdit: vi.fn(),
+    getCostSummary: vi.fn().mockResolvedValue(NO_COST),
+    list: vi.fn().mockResolvedValue([]),
     ...overrides
   };
 }
@@ -25,7 +34,7 @@ function DetailStub() {
 
 function renderAt(productService, path) {
   return render(
-    <AppProvider services={{ productService }}>
+    <AppProvider services={{ productService, stockEventService: productService, classificationService: productService }}>
       <MemoryRouter initialEntries={[path]}>
         <Routes>
           <Route path="/products/new" element={<ProductFormPage />} />
@@ -45,7 +54,7 @@ const renderEdit = (productService, id) => renderAt(productService, `/products/$
 function editService(existing, overrides = {}) {
   return makeMockService({
     getProduct: vi.fn().mockResolvedValue(existing),
-    updateProduct: vi.fn().mockResolvedValue({ product: existing, errors: [] }),
+    applyProductEdit: vi.fn().mockResolvedValue({ product: existing, errors: [] }),
     ...overrides
   });
 }
@@ -80,12 +89,12 @@ describe('ProductFormPage', () => {
       const productService = makeMockService();
       renderCreate(productService);
       expect(productService.getProduct).not.toHaveBeenCalled();
-      expect(productService.createProduct).not.toHaveBeenCalled();
+      expect(productService.createProductWithOpeningStock).not.toHaveBeenCalled();
     });
 
     it('submits name and notes and navigates to the new product detail', async () => {
       const productService = makeMockService({
-        createProduct: vi.fn().mockResolvedValue({
+        createProductWithOpeningStock: vi.fn().mockResolvedValue({
           product: { id: 'new-id', name: 'Parle-G', notes: 'crunchy' },
           errors: []
         })
@@ -97,14 +106,17 @@ describe('ProductFormPage', () => {
       fireEvent.click(screen.getByText('Save'));
 
       await waitFor(() => {
-        expect(productService.createProduct).toHaveBeenCalledWith({ name: 'Parle-G', notes: 'crunchy' });
+        expect(productService.createProductWithOpeningStock).toHaveBeenCalledWith({
+          fields: expect.objectContaining({ name: 'Parle-G', notes: 'crunchy' }),
+          openingStock: null
+        });
       });
       expect(await screen.findByText('Product detail: new-id')).toBeInTheDocument();
     });
 
     it('trims the name before creating', async () => {
       const productService = makeMockService({
-        createProduct: vi.fn().mockResolvedValue({ product: { id: 'n1' }, errors: [] })
+        createProductWithOpeningStock: vi.fn().mockResolvedValue({ product: { id: 'n1' }, errors: [] })
       });
       renderCreate(productService);
 
@@ -112,17 +124,15 @@ describe('ProductFormPage', () => {
       fireEvent.click(screen.getByText('Save'));
 
       await waitFor(() => {
-        expect(productService.createProduct).toHaveBeenCalledWith({ name: 'Parle-G', notes: '' });
+        expect(productService.createProductWithOpeningStock).toHaveBeenCalledWith({
+          fields: expect.objectContaining({ name: 'Parle-G', notes: '' }),
+          openingStock: null
+        });
       });
     });
 
-    it('shows the domain validation message, linked to the name input, and stays on the form', async () => {
-      const productService = makeMockService({
-        createProduct: vi.fn().mockResolvedValue({
-          product: { name: '' },
-          errors: ['Product needs a name or photo.']
-        })
-      });
+    it('shows the validation message at the top and at the Name field, linked to the input, and stays on the form', async () => {
+      const productService = makeMockService();
       renderCreate(productService);
 
       fireEvent.click(screen.getByText('Save'));
@@ -132,35 +142,45 @@ describe('ProductFormPage', () => {
 
       const nameInput = screen.getByLabelText(/name/i);
       expect(nameInput).toHaveAttribute('aria-invalid', 'true');
-      expect(nameInput.getAttribute('aria-describedby')).toContain(alert.id);
+      expect(nameInput.getAttribute('aria-describedby')).toContain('product-name-error');
+      expect(document.getElementById('product-name-error')).toHaveTextContent('Product needs a name or photo.');
+      // Nothing was sent anywhere: the form refuses before calling a service.
+      expect(productService.createProductWithOpeningStock).not.toHaveBeenCalled();
       expect(screen.queryByText(/Product detail:/)).not.toBeInTheDocument();
       expect(screen.queryByText('Product list')).not.toBeInTheDocument();
       // Not the save-failure message.
       expect(screen.queryByText(SAVE_FAILED)).not.toBeInTheDocument();
     });
 
-    it('whitespace-only name is sent trimmed and the domain message is shown', async () => {
-      const productService = makeMockService({
-        createProduct: vi.fn().mockResolvedValue({
-          product: { name: '' },
-          errors: ['Product needs a name or photo.']
-        })
-      });
+    it('a whitespace-only name is refused by the form and nothing is sent', async () => {
+      const productService = makeMockService();
       renderCreate(productService);
 
       fireEvent.change(screen.getByLabelText(/name/i), { target: { value: '   ' } });
       fireEvent.click(screen.getByText('Save'));
 
       await screen.findByRole('alert');
-      expect(productService.createProduct).toHaveBeenCalledWith({ name: '', notes: '' });
+      expect(productService.createProductWithOpeningStock).not.toHaveBeenCalled();
+    });
+
+    it('a problem the service reports is shown in the summary, and the entered values stay', async () => {
+      const productService = makeMockService({
+        createProductWithOpeningStock: vi.fn().mockResolvedValue({ product: null, event: null, errors: ['One.', 'Two.'] })
+      });
+      renderCreate(productService);
+
+      fireEvent.change(screen.getByLabelText(/name/i), { target: { value: 'Soap' } });
+      fireEvent.click(screen.getByText('Save'));
+
+      const alert = await screen.findByRole('alert');
+      expect(within(alert).getAllByRole('listitem').map((li) => li.textContent)).toEqual(['One.', 'Two.']);
+      expect(screen.getByLabelText(/name/i)).toHaveValue('Soap');
+      expect(screen.queryByText(/Product detail:/)).not.toBeInTheDocument();
     });
 
     it('clears a previous validation error when resubmitting', async () => {
-      const createProduct = vi
-        .fn()
-        .mockResolvedValueOnce({ product: {}, errors: ['Product needs a name or photo.'] })
-        .mockResolvedValueOnce({ product: { id: 'n2' }, errors: [] });
-      renderCreate(makeMockService({ createProduct }));
+      const createProductWithOpeningStock = vi.fn().mockResolvedValue({ product: { id: 'n2' }, errors: [] });
+      renderCreate(makeMockService({ createProductWithOpeningStock }));
 
       fireEvent.click(screen.getByText('Save'));
       await screen.findByRole('alert');
@@ -169,12 +189,13 @@ describe('ProductFormPage', () => {
       fireEvent.click(screen.getByText('Save'));
 
       expect(await screen.findByText('Product detail: n2')).toBeInTheDocument();
+      expect(createProductWithOpeningStock).toHaveBeenCalledTimes(1);
     });
 
     it('shows a friendly save failure, keeps the entered values and resets saving', async () => {
       const consoleError = captureConsoleError('Saving the product failed.');
       const productService = makeMockService({
-        createProduct: vi.fn().mockRejectedValue(new Error('offline: write failed'))
+        createProductWithOpeningStock: vi.fn().mockRejectedValue(new Error('offline: write failed'))
       });
       renderCreate(productService);
 
@@ -203,7 +224,7 @@ describe('ProductFormPage', () => {
     it('disables the button and shows Saving… while the save is in flight', async () => {
       let resolveCreate;
       const productService = makeMockService({
-        createProduct: vi.fn().mockReturnValue(new Promise((resolve) => (resolveCreate = resolve)))
+        createProductWithOpeningStock: vi.fn().mockReturnValue(new Promise((resolve) => (resolveCreate = resolve)))
       });
       renderCreate(productService);
 
@@ -213,7 +234,7 @@ describe('ProductFormPage', () => {
       const busy = await screen.findByRole('button', { name: 'Saving…' });
       expect(busy).toBeDisabled();
       fireEvent.submit(busy.closest('form'));
-      expect(productService.createProduct).toHaveBeenCalledTimes(1);
+      expect(productService.createProductWithOpeningStock).toHaveBeenCalledTimes(1);
 
       resolveCreate({ product: { id: 'n3' }, errors: [] });
       expect(await screen.findByText('Product detail: n3')).toBeInTheDocument();
@@ -254,7 +275,7 @@ describe('ProductFormPage', () => {
 
     it('navigates to the same product detail after a successful edit', async () => {
       const productService = editService(existing, {
-        updateProduct: vi.fn().mockResolvedValue({ product: { ...existing, name: 'Good Day Deluxe' }, errors: [] })
+        applyProductEdit: vi.fn().mockResolvedValue({ product: { ...existing, name: 'Good Day Deluxe' }, errors: [] })
       });
       renderEdit(productService, 'p1');
       await waitForEditForm();
@@ -265,10 +286,8 @@ describe('ProductFormPage', () => {
       expect(await screen.findByText('Product detail: p1')).toBeInTheDocument();
     });
 
-    it('shows the domain validation message linked to the name input and stays on the form', async () => {
-      const productService = editService(existing, {
-        updateProduct: vi.fn().mockResolvedValue({ product: existing, errors: ['Product needs a name or photo.'] })
-      });
+    it('shows the validation message at the top and at the Name field, and stays on the form', async () => {
+      const productService = editService(existing);
       renderEdit(productService, 'p1');
       await waitForEditForm();
 
@@ -277,8 +296,9 @@ describe('ProductFormPage', () => {
 
       const alert = await screen.findByRole('alert');
       expect(alert).toHaveTextContent('Product needs a name or photo.');
-      expect(screen.getByLabelText(/name/i).getAttribute('aria-describedby')).toContain(alert.id);
+      expect(screen.getByLabelText(/name/i).getAttribute('aria-describedby')).toContain('product-name-error');
       expect(screen.getByLabelText(/name/i)).toHaveValue('');
+      expect(productService.applyProductEdit).not.toHaveBeenCalled();
       expect(screen.queryByText(/Product detail:/)).not.toBeInTheDocument();
     });
 
@@ -291,10 +311,7 @@ describe('ProductFormPage', () => {
 
     // 7H D3: the error list was a <ul role="alert">, which replaces the list's own role.
     it('announces validation errors with a div alert that contains a real list, and keeps the field link', async () => {
-      const productService = makeMockService({
-        createProduct: vi.fn().mockResolvedValue({ product: { name: '' }, errors: ['Product needs a name or photo.'] })
-      });
-      renderCreate(productService);
+      renderCreate(makeMockService());
       fireEvent.click(screen.getByText('Save'));
 
       const alert = await screen.findByRole('alert');
@@ -304,7 +321,7 @@ describe('ProductFormPage', () => {
       expect(list).not.toHaveAttribute('role');
       expect(within(list).getAllByRole('listitem').map((li) => li.textContent)).toEqual(['Product needs a name or photo.']);
       expect(document.querySelectorAll('ul[role], ol[role]')).toHaveLength(0);
-      expect(screen.getByLabelText(/name/i).getAttribute('aria-describedby')).toContain('product-form-errors');
+      expect(screen.getByLabelText(/name/i).getAttribute('aria-describedby')).toContain('product-name-error');
     });
 
     // 7H D5: the edit form's not-found state had no page-level heading.
@@ -349,7 +366,7 @@ describe('ProductFormPage', () => {
     it('shows a friendly save failure, keeps the entered values and resets saving', async () => {
       const consoleError = captureConsoleError('Saving the product failed.');
       const productService = editService(existing, {
-        updateProduct: vi.fn().mockRejectedValue(new Error('productRepository.update() may not modify quantity.'))
+        applyProductEdit: vi.fn().mockRejectedValue(new Error('productRepository.update() may not modify quantity.'))
       });
       renderEdit(productService, 'p1');
       await waitForEditForm();
@@ -404,16 +421,16 @@ describe('ProductFormPage', () => {
       const svc = await submitEdit(existing, () =>
         fireEvent.change(screen.getByLabelText(/name/i), { target: { value: 'Good Day Deluxe' } })
       );
-      await waitFor(() => expect(svc.updateProduct).toHaveBeenCalledTimes(1));
-      expect(svc.updateProduct).toHaveBeenCalledWith(existing, { name: 'Good Day Deluxe' });
+      await waitFor(() => expect(svc.applyProductEdit).toHaveBeenCalledTimes(1));
+      expect(svc.applyProductEdit).toHaveBeenCalledWith(existing.id, { name: 'Good Day Deluxe' });
     });
 
     it('changing only the notes sends only notes', async () => {
       const svc = await submitEdit(existing, () =>
         fireEvent.change(screen.getByLabelText(/notes/i), { target: { value: 'crispy' } })
       );
-      await waitFor(() => expect(svc.updateProduct).toHaveBeenCalledTimes(1));
-      expect(svc.updateProduct).toHaveBeenCalledWith(existing, { notes: 'crispy' });
+      await waitFor(() => expect(svc.applyProductEdit).toHaveBeenCalledTimes(1));
+      expect(svc.applyProductEdit).toHaveBeenCalledWith(existing.id, { notes: 'crispy' });
     });
 
     it('changing both sends both', async () => {
@@ -421,22 +438,22 @@ describe('ProductFormPage', () => {
         fireEvent.change(screen.getByLabelText(/name/i), { target: { value: 'Marie' } });
         fireEvent.change(screen.getByLabelText(/notes/i), { target: { value: 'plain' } });
       });
-      await waitFor(() => expect(svc.updateProduct).toHaveBeenCalledTimes(1));
-      expect(svc.updateProduct).toHaveBeenCalledWith(existing, { name: 'Marie', notes: 'plain' });
+      await waitFor(() => expect(svc.applyProductEdit).toHaveBeenCalledTimes(1));
+      expect(svc.applyProductEdit).toHaveBeenCalledWith(existing.id, { name: 'Marie', notes: 'plain' });
     });
 
     it('submitting unchanged values does not call update and goes to the detail page', async () => {
       const svc = await submitEdit(existing, () => {});
       expect(await screen.findByText('Product detail: p1')).toBeInTheDocument();
-      expect(svc.updateProduct).not.toHaveBeenCalled();
-      expect(svc.createProduct).not.toHaveBeenCalled();
+      expect(svc.applyProductEdit).not.toHaveBeenCalled();
+      expect(svc.createProductWithOpeningStock).not.toHaveBeenCalled();
     });
 
     it('a photo-only product (null name) saved untouched makes no write', async () => {
       const photoOnly = { id: 'p2', name: null, photoRef: 'photo-1', notes: null, quantity: 0 };
       const svc = await submitEdit(photoOnly, () => {});
       expect(await screen.findByText('Product detail: p2')).toBeInTheDocument();
-      expect(svc.updateProduct).not.toHaveBeenCalled();
+      expect(svc.applyProductEdit).not.toHaveBeenCalled();
     });
 
     it('a photo-only product gaining a name sends only name', async () => {
@@ -444,16 +461,16 @@ describe('ProductFormPage', () => {
       const svc = await submitEdit(photoOnly, () =>
         fireEvent.change(screen.getByLabelText(/name/i), { target: { value: 'Mystery biscuit' } })
       );
-      await waitFor(() => expect(svc.updateProduct).toHaveBeenCalledTimes(1));
-      expect(svc.updateProduct).toHaveBeenCalledWith(photoOnly, { name: 'Mystery biscuit' });
+      await waitFor(() => expect(svc.applyProductEdit).toHaveBeenCalledTimes(1));
+      expect(svc.applyProductEdit).toHaveBeenCalledWith(photoOnly.id, { name: 'Mystery biscuit' });
     });
 
     it('surrounding whitespace in a changed name is trimmed before submission', async () => {
       const svc = await submitEdit(existing, () =>
         fireEvent.change(screen.getByLabelText(/name/i), { target: { value: '  Marie  ' } })
       );
-      await waitFor(() => expect(svc.updateProduct).toHaveBeenCalledTimes(1));
-      expect(svc.updateProduct).toHaveBeenCalledWith(existing, { name: 'Marie' });
+      await waitFor(() => expect(svc.applyProductEdit).toHaveBeenCalledTimes(1));
+      expect(svc.applyProductEdit).toHaveBeenCalledWith(existing.id, { name: 'Marie' });
     });
 
     it('adding only surrounding whitespace to the name is not a change', async () => {
@@ -461,7 +478,7 @@ describe('ProductFormPage', () => {
         fireEvent.change(screen.getByLabelText(/name/i), { target: { value: '  Good Day ' } })
       );
       expect(await screen.findByText('Product detail: p1')).toBeInTheDocument();
-      expect(svc.updateProduct).not.toHaveBeenCalled();
+      expect(svc.applyProductEdit).not.toHaveBeenCalled();
     });
 
     it('a whitespace-only name on a photo-only product is not a change', async () => {
@@ -470,31 +487,31 @@ describe('ProductFormPage', () => {
         fireEvent.change(screen.getByLabelText(/name/i), { target: { value: '   ' } })
       );
       expect(await screen.findByText('Product detail: p2')).toBeInTheDocument();
-      expect(svc.updateProduct).not.toHaveBeenCalled();
+      expect(svc.applyProductEdit).not.toHaveBeenCalled();
     });
 
     it('a missing note and an empty note are the same (no notes change)', async () => {
       const noNotes = { id: 'p3', name: 'Soap', notes: null, quantity: 1 };
       const svc = await submitEdit(noNotes, () => {});
       expect(await screen.findByText('Product detail: p3')).toBeInTheDocument();
-      expect(svc.updateProduct).not.toHaveBeenCalled();
+      expect(svc.applyProductEdit).not.toHaveBeenCalled();
     });
 
     it('clearing existing notes sends an empty notes value', async () => {
       const svc = await submitEdit(existing, () =>
         fireEvent.change(screen.getByLabelText(/notes/i), { target: { value: '' } })
       );
-      await waitFor(() => expect(svc.updateProduct).toHaveBeenCalledTimes(1));
-      expect(svc.updateProduct).toHaveBeenCalledWith(existing, { notes: '' });
+      await waitFor(() => expect(svc.applyProductEdit).toHaveBeenCalledTimes(1));
+      expect(svc.applyProductEdit).toHaveBeenCalledWith(existing.id, { notes: '' });
     });
 
-    it('never sends quantity or other fields, and passes the loaded snapshot', async () => {
+    it('never sends quantity or other fields, and names the product by id so the edit applies to the latest stored copy', async () => {
       const svc = await submitEdit(existing, () =>
         fireEvent.change(screen.getByLabelText(/name/i), { target: { value: 'X' } })
       );
-      await waitFor(() => expect(svc.updateProduct).toHaveBeenCalledTimes(1));
-      const [snapshot, patch] = svc.updateProduct.mock.calls[0];
-      expect(snapshot).toBe(existing);
+      await waitFor(() => expect(svc.applyProductEdit).toHaveBeenCalledTimes(1));
+      const [productId, patch] = svc.applyProductEdit.mock.calls[0];
+      expect(productId).toBe('p1');
       expect(Object.keys(patch)).toEqual(['name']);
     });
   });

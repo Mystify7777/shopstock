@@ -4,52 +4,57 @@ import { useAppContext } from '../contexts/AppContext.jsx';
 import { useAsyncResource } from '../hooks/useAsyncResource.js';
 import NotFoundState from '../components/NotFoundState.jsx';
 import ResourceView from '../components/ResourceView.jsx';
+import TextField from '../components/product-form/TextField.jsx';
+import ClassificationFields from '../components/product-form/ClassificationFields.jsx';
+import OpeningStockFields from '../components/product-form/OpeningStockFields.jsx';
+import PricingFields from '../components/product-form/PricingFields.jsx';
+import LowStockFields from '../components/product-form/LowStockFields.jsx';
+import {
+  emptyFormValues,
+  formValuesFromProduct,
+  validateFormValues,
+  buildCreateInput,
+  buildEditPatch,
+  messagesInFieldOrder,
+  computePricingView,
+  costSummaryFromOpeningStock,
+  parseNumberInput
+} from '../domain/product/productFormModel.js';
 
 /**
- * Product create/edit form (Phase 7F, Issue #22).
+ * Product create/edit form (Phase 7F, Issue #22; extended by #33A).
  *
- * Scope is deliberately the existing two fields, name and notes. The page
- * is a UI adapter only: validation stays in the domain, change detection
- * and ProductChangeEvents in productService, persistence and sync in the
- * repository. What this file owns is the form's own write semantics --
- * what it hands to the service.
+ * The page is a UI adapter only. What the fields mean, how they are validated, what a
+ * create or an edit sends and how the pricing lines are worked out all live in
+ * domain/product/productFormModel.js; validation of the product itself stays in the
+ * domain, change detection and ProductChangeEvents in productService, persistence and sync
+ * in the repositories. What this file owns is what it hands to the services:
  *
- *   create  productService.createProduct({ name, notes })
- *   edit    productService.updateProduct(snapshot, patch), where `patch`
- *           holds ONLY the fields that actually changed. An empty patch
- *           is a no-op: nothing is written, no ProductChangeEvent is
- *           created, nothing is queued for sync.
+ *   create  stockEventService.createProductWithOpeningStock({ fields, openingStock })
+ *           one transaction: the product and, when a quantity was entered, its ADD stock
+ *           event. No quantity ever goes in `fields`.
+ *   edit    productService.applyProductEdit(product.id, patch), where `patch` holds ONLY
+ *           the fields the user changed, applied to the product as stored at that moment.
+ *           An empty patch is a no-op: nothing is written, no ProductChangeEvent is
+ *           created, nothing is queued for sync. A field the user did not touch is never
+ *           sent, so a device holding an older copy cannot overwrite another device's change.
  *
- * Name is trimmed on submit. For comparison, null / undefined / '' /
- * whitespace-only names are all "no name", so opening a photo-only
- * product (name null) and saving untouched cannot create a false
- * null -> '' change.
+ * Name is trimmed on submit. For comparison, null / undefined / '' / whitespace-only names
+ * are all "no name", so opening a photo-only product (name null) and saving untouched cannot
+ * create a false null -> '' change.
+ *
+ * Problems are shown twice on purpose: a summary at the top (what is wrong, in one place)
+ * and a message at each field (where to fix it, tied to the control for screen readers).
  */
 
-/** "No name" in all its forms compares as ''. Used for the name field only. */
-function normalizeName(value) {
-  return typeof value === 'string' ? value.trim() : '';
-}
+const LIST_TYPES = ['category', 'unit', 'location', 'tag'];
 
-/** A missing note and an empty note are the same thing. */
-function normalizeNotes(value) {
-  return typeof value === 'string' ? value : '';
-}
-
-/**
- * Build the edit patch: only the editable fields whose normalized value
- * differs from the snapshot the form was opened with.
- */
-function buildPatch(product, name, notes) {
-  const patch = {};
-  const nextName = normalizeName(name);
-  if (nextName !== normalizeName(product.name)) {
-    patch.name = nextName;
-  }
-  if (notes !== normalizeNotes(product.notes)) {
-    patch.notes = notes;
-  }
-  return patch;
+/** The shop's four lists, archived records included (so a stored choice can always be named). */
+async function loadLists(classificationService) {
+  const entries = await Promise.all(
+    LIST_TYPES.map(async (type) => [type, await classificationService.list(type, { includeArchived: true })])
+  );
+  return Object.fromEntries(entries);
 }
 
 function describedBy(...ids) {
@@ -93,28 +98,73 @@ function EditProduct({ id }) {
  *   mode, or null when creating.
  */
 function ProductForm({ product }) {
-  const { productService } = useAppContext();
+  const { productService, stockEventService, classificationService } = useAppContext();
   const navigate = useNavigate();
   const isEdit = product !== null;
 
-  const [name, setName] = useState(product?.name || '');
-  const [notes, setNotes] = useState(product?.notes || '');
-  const [errors, setErrors] = useState([]);
+  const [values, setValues] = useState(() => (isEdit ? formValuesFromProduct(product) : emptyFormValues()));
+  // Two kinds of problem. A field's own (fieldErrors) is tied to that field and goes away as
+  // soon as the field is edited. One the service reported (serviceErrors) belongs to no single
+  // field and stays until the next save. The summary at the top is DERIVED from both, so it
+  // can never say something the fields no longer do.
+  const [fieldErrors, setFieldErrors] = useState({});
+  const [serviceErrors, setServiceErrors] = useState([]);
   const [saving, setSaving] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
 
+  const lists = useAsyncResource(() => loadLists(classificationService), [classificationService]);
+  // Edit only: what the product's stock history says about cost. A new product has none yet.
+  const costResource = useAsyncResource(
+    () => (isEdit ? stockEventService.getCostSummary(product.id) : Promise.resolve(null)),
+    [stockEventService, isEdit, product?.id]
+  );
+
   const cancelTo = isEdit ? `/products/${product.id}` : '/products';
+
+  function setField(field, value) {
+    setValues((current) => ({ ...current, [field]: value }));
+    // Typing into a field that had a problem clears that field's message, here and in the
+    // summary (which is derived from these), right away.
+    setFieldErrors(({ [field]: _cleared, ...rest }) => rest);
+  }
+
+  // Pricing lines, worked out from what is typed and what is known about cost.
+  const price = parseNumberInput(values.sellingPrice);
+  const margin = parseNumberInput(values.marginOverride);
+  let costSummary = null;
+  let costState = 'ready';
+  if (isEdit) {
+    costState = costResource.status === 'success' ? 'ready' : costResource.status;
+    costSummary = costResource.status === 'success' ? costResource.data : null;
+  } else {
+    const quantity = parseNumberInput(values.openingQuantity);
+    const cost = parseNumberInput(values.openingCost);
+    costSummary = costSummaryFromOpeningStock(quantity.valid ? quantity.value : null, cost.valid ? cost.value : null);
+  }
+  const pricingView = computePricingView({
+    sellingPrice: price.valid ? price.value : null,
+    marginOverride: margin.valid ? margin.value : null,
+    costSummary
+  });
 
   async function handleSubmit(event) {
     event.preventDefault();
     if (saving) return;
 
-    setErrors([]);
+    setServiceErrors([]);
+    setFieldErrors({});
     setSaveFailed(false);
+
+    const check = validateFormValues(values, { mode: isEdit ? 'edit' : 'create', hasPhoto: Boolean(product?.photoRef) });
+    if (check.messages.length > 0) {
+      // Something to fix first: nothing is sent anywhere, and every entered value stays.
+      setFieldErrors(check.errors);
+      return;
+    }
 
     let patch = null;
     if (isEdit) {
-      patch = buildPatch(product, name, notes);
+      patch = buildEditPatch(product, values);
       if (Object.keys(patch).length === 0) {
         // Nothing changed: no write, no change events, no sync.
         navigate(`/products/${product.id}`);
@@ -125,43 +175,41 @@ function ProductForm({ product }) {
     setSaving(true);
     try {
       const result = isEdit
-        ? await productService.updateProduct(product, patch)
-        : await productService.createProduct({ name: normalizeName(name), notes });
+        ? await productService.applyProductEdit(product.id, patch)
+        : await stockEventService.createProductWithOpeningStock(buildCreateInput(values));
 
       if (result.errors.length > 0) {
-        // Domain validation: expected and recoverable. Entered values stay.
-        setErrors(result.errors);
+        // The domain refused it: expected and recoverable. Entered values stay.
+        setServiceErrors(result.errors);
         setSaving(false);
         return;
       }
 
       navigate(`/products/${result.product.id}`);
     } catch (err) {
-      // Unexpected failure (local write failed, or the product changed
-      // underneath this form). Shown as a friendly message, never the raw
-      // exception text; the entered values stay as they are.
+      // Unexpected failure (local write failed, or the product no longer exists). Shown as
+      // a friendly message, never the raw exception text; the entered values stay as they are.
       console.error('Saving the product failed.', err);
       setSaveFailed(true);
       setSaving(false);
     }
   }
 
-  const hasErrors = errors.length > 0;
+  const summary = [...new Set([...messagesInFieldOrder(fieldErrors), ...serviceErrors])];
+  const hasErrors = summary.length > 0;
 
   return (
     <div className="product-form">
       <h1>{isEdit ? 'Edit Product' : 'Add Product'}</h1>
       <p className="product-form__context">
-        {isEdit
-          ? 'Change the details below, then save.'
-          : 'Add a product to your stock. You can add stock to it after saving.'}
+        {isEdit ? 'Change the details below, then save.' : 'Add a product to your stock.'}
       </p>
 
       <form onSubmit={handleSubmit} noValidate>
         {hasErrors && (
           <div role="alert" id="product-form-errors" className="notice notice--danger">
             <ul>
-              {errors.map((message) => (
+              {summary.map((message) => (
                 <li key={message}>{message}</li>
               ))}
             </ul>
@@ -174,39 +222,44 @@ function ProductForm({ product }) {
           </p>
         )}
 
-        <fieldset className="product-form__group">
-          <legend>Product details</legend>
+        <div className="product-form__columns">
+          <div className="product-form__column">
+            <fieldset className="product-form__group">
+              <legend>Product details</legend>
+              <TextField
+                id="product-name"
+                label="Name"
+                value={values.name}
+                onChange={(value) => setField('name', value)}
+                help="The name you’ll look for when searching."
+                error={fieldErrors.name}
+              />
+              <TextField
+                id="product-notes"
+                label="Notes (optional)"
+                value={values.notes}
+                onChange={(value) => setField('notes', value)}
+                help="Anything worth remembering about this product."
+                multiline
+              />
+            </fieldset>
 
-          <div className="product-form__field">
-            <label htmlFor="product-name">Name</label>
-            <input
-              id="product-name"
-              type="text"
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-              // Every error the domain can return for this form is the
-              // name-or-photo identity rule, so the list belongs to this input.
-              aria-invalid={hasErrors || undefined}
-              aria-describedby={describedBy('product-name-help', hasErrors && 'product-form-errors')}
-            />
-            <p id="product-name-help" className="product-form__help">
-              The name you&rsquo;ll look for when searching.
-            </p>
+            <ClassificationFields values={values} onChange={setField} lists={lists} />
           </div>
 
-          <div className="product-form__field">
-            <label htmlFor="product-notes">Notes (optional)</label>
-            <textarea
-              id="product-notes"
-              value={notes}
-              onChange={(event) => setNotes(event.target.value)}
-              aria-describedby="product-notes-help"
+          <div className="product-form__column">
+            {!isEdit && <OpeningStockFields values={values} onChange={setField} errors={fieldErrors} />}
+            <PricingFields
+              values={values}
+              onChange={setField}
+              errors={fieldErrors}
+              view={pricingView}
+              costState={costState}
+              onRetryCost={costResource.reload}
             />
-            <p id="product-notes-help" className="product-form__help">
-              Anything worth remembering about this product.
-            </p>
+            <LowStockFields values={values} onChange={setField} errors={fieldErrors} />
           </div>
-        </fieldset>
+        </div>
 
         <div className="product-form__actions">
           <button

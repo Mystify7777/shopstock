@@ -5,6 +5,7 @@ import {
   emptyFormValues,
   formValuesFromProduct,
   validateFormValues,
+  messagesInFieldOrder,
   buildCreateInput,
   buildEditPatch,
   computePricingView,
@@ -629,5 +630,26 @@ describe('costSummaryFromOpeningStock', () => {
     for (const cost of [-1, NaN, Infinity, '8.5', undefined]) {
       expect(costSummaryFromOpeningStock(5, cost)).toMatchObject({ coverage: 'none', averageKnownCost: null, totalQuantity: 5 });
     }
+  });
+});
+
+describe('messagesInFieldOrder', () => {
+  it('lists the messages in the order the fields appear on the form', () => {
+    expect(messagesInFieldOrder({ openingQuantity: 'Q', lowStockThreshold: 'T', name: 'N', sellingPrice: 'S', marginOverride: 'M', openingCost: 'C', openingPurchaseDate: 'D' }))
+      .toEqual(['N', 'S', 'M', 'T', 'Q', 'C', 'D']);
+  });
+
+  it('lists a message once, however many fields share it', () => {
+    expect(messagesInFieldOrder({ name: 'Same.', sellingPrice: 'Same.', marginOverride: 'Other.' })).toEqual(['Same.', 'Other.']);
+  });
+
+  it('is empty for no problems, and ignores keys that are not fields of the form', () => {
+    expect(messagesInFieldOrder({})).toEqual([]);
+    expect(messagesInFieldOrder({ notAField: 'x', name: undefined })).toEqual([]);
+  });
+
+  it('agrees with what validateFormValues returns', () => {
+    const { errors, messages } = validateFormValues({ ...emptyFormValues('2026-12-04'), name: '', sellingPrice: '-1', openingQuantity: '0' }, { mode: 'create' });
+    expect(messagesInFieldOrder(errors)).toEqual(messages);
   });
 });
