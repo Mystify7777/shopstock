@@ -377,3 +377,70 @@
   margin-top: var(--space-2);
   min-height: var(--touch-target-min);
 }
+
+/* ---------------------------------------------------------------------------
+ * #33A: where the product fits (category, locations, tags), the unit beside the
+ * quantity, and notes. Read-only: nothing here is a control. Tokens only.
+ * ------------------------------------------------------------------------- */
+
+.product-detail__meta {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-4);
+}
+
+.product-detail__meta p,
+.product-detail__meta-group {
+  margin: 0;
+}
+
+.product-detail__meta-label {
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-helper);
+}
+
+.product-detail__meta-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.product-detail__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.product-detail__chip {
+  max-width: 100%;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-full);
+  background: var(--color-surface-muted);
+  color: var(--color-text);
+  overflow-wrap: anywhere; /* a long name wraps instead of widening the page */
+}
+
+.product-detail__unit {
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.product-detail__notes {
+  margin: var(--space-6) 0 0;
+}
+
+.product-detail__notes h2 {
+  margin: 0 0 var(--space-2);
+}
+
+.product-detail__notes p {
+  margin: 0;
+  white-space: pre-wrap; /* keep the line breaks the user typed */
+  overflow-wrap: anywhere;
+}

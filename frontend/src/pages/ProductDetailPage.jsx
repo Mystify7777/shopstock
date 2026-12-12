@@ -15,6 +15,8 @@ import {
 import { todayDateOnly } from '../domain/shared/dates.js';
 import { hasAddStockIntent } from '../navigation/addStockIntent.js';
 import { DEFAULT_LOW_STOCK_THRESHOLD } from '../../../shared/constants.js';
+import { loadClassificationLists } from '../services/classificationLists.js';
+import { describeClassifications, hasClassificationToShow } from '../domain/classification/productClassificationView.js';
 
 const UNDO_TOAST_DURATION_MS = 5000;
 
@@ -106,8 +108,30 @@ function isTextEntry(element) {
   );
 }
 
+/**
+ * A labelled row of read-only chips (a product's locations or tags). Not controls: nothing
+ * here is interactive, so nothing needs a touch target.
+ */
+function ChipList({ label, items }) {
+  const labelId = `product-detail-${label.toLowerCase()}`;
+  return (
+    <div className="product-detail__meta-group">
+      <span id={labelId} className="product-detail__meta-label">
+        {label}
+      </span>
+      <ul className="product-detail__chips" aria-labelledby={labelId}>
+        {items.map((item) => (
+          <li key={item.id} className="product-detail__chip">
+            {item.label}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 export default function ProductDetailPage() {
-  const { productService, stockEventService } = useAppContext();
+  const { productService, stockEventService, classificationService } = useAppContext();
   const { id } = useParams();
   const location = useLocation();
   const navigate = useNavigate();
@@ -117,6 +141,13 @@ export default function ProductDetailPage() {
     [productService, id]
   );
   const historyResource = useAsyncResource(() => stockEventService.getHistory(id), [stockEventService, id]);
+  // The names behind the product's ids (category, unit, locations, tags). Reading them is a
+  // courtesy to the reader, never a reason to fail the page: while they load, or if they
+  // cannot be loaded, the page simply shows no names. No spinner and no alert for them.
+  const classificationResource = useAsyncResource(
+    () => loadClassificationLists(classificationService),
+    [classificationService]
+  );
   const orderedHistory = useMemo(
     () => (historyResource.data ? orderHistoryNewestFirst(historyResource.data) : []),
     [historyResource.data]
@@ -718,6 +749,15 @@ export default function ProductDetailPage() {
           });
           const lowStock = needsAttention(status);
           const hasPrice = typeof product.sellingPrice === 'number' && Number.isFinite(product.sellingPrice);
+          const view = describeClassifications(
+            product,
+            classificationResource.status === 'success' ? classificationResource.data : null
+          );
+          // Whether there is anything to show is decided on the trimmed text, but what is shown
+          // is the user's notes exactly as written: leading and trailing line breaks and spaces
+          // included.
+          const notes = typeof product.notes === 'string' ? product.notes : '';
+          const hasNotes = notes.trim() !== '';
 
           return (
             <>
@@ -728,12 +768,30 @@ export default function ProductDetailPage() {
                 </Link>
               </div>
 
+              {hasClassificationToShow(view) && (
+                <div className="product-detail__meta">
+                  {view.category && (
+                    <p className="product-detail__category">
+                      <span className="product-detail__meta-label">Category</span> {view.category}
+                    </p>
+                  )}
+                  {view.locations.length > 0 && <ChipList label="Locations" items={view.locations} />}
+                  {view.tags.length > 0 && <ChipList label="Tags" items={view.tags} />}
+                </div>
+              )}
+
               <div className="product-detail__summary" aria-busy={productResource.isReloading}>
-                {/* Quantity is the dominant figure; the status is the shared badge. No unit:
-                    the product only carries a unit id, and the page does not resolve it. */}
+                {/* Quantity is the dominant figure, with the product's unit beside it (as the shop
+                    named it, never pluralised: units are the shop's own words) when it can be
+                    named; the status is the shared badge. */}
                 <p className="product-detail__quantity">
                   <span className="product-detail__quantity-label">Quantity</span>{' '}
                   <span className="product-detail__quantity-figure">{product.quantity}</span>{' '}
+                  {view.unit && (
+                    <>
+                      <span className="product-detail__unit">{view.unit}</span>{' '}
+                    </>
+                  )}
                   {lowStock ? (
                     <span className={`badge badge--${status === STOCK_STATUS.OUT ? 'out' : 'low'}`}>{status}</span>
                   ) : (
@@ -955,6 +1013,13 @@ export default function ProductDetailPage() {
                     Continue
                   </button>
                 </div>
+              )}
+
+              {hasNotes && (
+                <section className="product-detail__notes">
+                  <h2>Notes</h2>
+                  <p>{notes}</p>
+                </section>
               )}
 
               <section className="product-detail__history" aria-busy={historyResource.isReloading}>

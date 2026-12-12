@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useAppContext } from '../contexts/AppContext.jsx';
 import { useAsyncResource } from '../hooks/useAsyncResource.js';
+import { loadClassificationLists } from '../services/classificationLists.js';
 import NotFoundState from '../components/NotFoundState.jsx';
 import ResourceView from '../components/ResourceView.jsx';
 import TextField from '../components/product-form/TextField.jsx';
@@ -46,16 +47,6 @@ import {
  * Problems are shown twice on purpose: a summary at the top (what is wrong, in one place)
  * and a message at each field (where to fix it, tied to the control for screen readers).
  */
-
-const LIST_TYPES = ['category', 'unit', 'location', 'tag'];
-
-/** The shop's four lists, archived records included (so a stored choice can always be named). */
-async function loadLists(classificationService) {
-  const entries = await Promise.all(
-    LIST_TYPES.map(async (type) => [type, await classificationService.list(type, { includeArchived: true })])
-  );
-  return Object.fromEntries(entries);
-}
 
 function describedBy(...ids) {
   const present = ids.filter(Boolean);
@@ -112,7 +103,7 @@ function ProductForm({ product }) {
   const [saving, setSaving] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
 
-  const lists = useAsyncResource(() => loadLists(classificationService), [classificationService]);
+  const lists = useAsyncResource(() => loadClassificationLists(classificationService), [classificationService]);
   // Edit only: what the product's stock history says about cost. A new product has none yet.
   const costResource = useAsyncResource(
     () => (isEdit ? stockEventService.getCostSummary(product.id) : Promise.resolve(null)),

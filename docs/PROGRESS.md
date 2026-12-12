@@ -3901,6 +3901,35 @@ Controls: sending the whole form instead of the changed fields fails 20 page tes
 records fails 2; a literal pixel size fails the token test. **Not verified:** a real browser (layout,
 focus rings, contrast, enlarged text, soft keyboard), screen readers, long names on a real narrow screen.
 
+### #33A slice 4c — the product page says where the product fits
+
+**What it shows.** Under the title: the category as a labelled line, and locations and tags as
+named lists of read-only chips (only the groups the product has; no empty block). Beside the quantity:
+the product's unit, as the shop named it and never pluralised (units are the shop's own words, so
+"24 Packet", "12.5 Kg"). After the stock actions and before the history: the product's notes under a
+"Notes" heading, as plain text exactly as written, with line breaks and any leading or trailing whitespace kept (never as markup; only the decision whether to show the section looks at the trimmed text), and no section at all
+for empty or whitespace-only notes. The quantity row's old comment saying the page does not resolve the
+unit is gone, because it now does.
+
+**Where the names come from.** `services/classificationLists.js` loads the four lists (archived records
+included) and is now shared with the product form, which no longer has its own copy.
+`domain/classification/productClassificationView.js` (pure) turns the product's ids into names:
+an archived record is named and marked "(archived)" because the product still holds it; an id with
+no record, or a record with no usable name, is LEFT OUT and no raw id is ever shown as a name (the edit
+form, where it can be removed, says "Removed <thing>" instead); repeated ids show once; missing or
+malformed lists mean nothing to show, never an error.
+
+**Reading names never costs the page anything.** While the lists load there is no loading text; if they
+cannot be loaded (or no classification service is provided) the page shows no names, no alert, and
+everything else exactly as before. The existing detail tests, which provide no classification service,
+pass unchanged.
+
+**Verified.** 26 page tests (`ProductDetailPage.classification.test.jsx`), 14 for the helper and the
+loader, 8 CSS tests (read-only chips: wrap long names, tokens only, no pointer cursor, no positioning,
+so nothing touches the fixed action bar). Controls: dropping the archived marker fails 3 tests; showing
+a raw id for a missing record fails 4. **Not verified:** a real browser (how it looks and wraps),
+screen readers, long names on a narrow screen.
+
 ## Phase 8 — Export + PWA polish + hardening — NOT STARTED
 
 > Candidate items surfaced during 7I. **Not scoped and not committed to;** listed
