@@ -3930,6 +3930,18 @@ so nothing touches the fixed action bar). Controls: dropping the archived marker
 a raw id for a missing record fails 4. **Not verified:** a real browser (how it looks and wraps),
 screen readers, long names on a narrow screen.
 
+### CI — two clock-dependent tests
+
+CI run 10 (`8d3ae88`) failed in `productFormModel.integration.test.js`: two writes in one
+millisecond left `updatedAt` out of the sparse patch. Runs 5 and 8 failed in
+`stockEventService.test.js` `getHistory`: equal `recordedAt` values have no defined order (#47).
+Both tests now set the clock between writes. Assertions and production code are unchanged.
+Verification is recorded on the CI run for the commit; a local pass is not a CI pass.
+
+Follow-up, same cause: five tests that had not yet failed in CI (three in the form integration
+test, one repository ordering test, one latest-cost test) now set the clock between writes.
+Found by running the suite with `Date` frozen. Assertions are unchanged.
+
 ## Phase 8 — Export + PWA polish + hardening — NOT STARTED
 
 > Candidate items surfaced during 7I. **Not scoped and not committed to;** listed

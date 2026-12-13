@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createDatabase } from '../data/db/schema.js';
 import { createProductRepository } from '../data/repositories/productRepository.js';
 import { createClassificationRepository } from '../data/repositories/classificationRepository.js';
@@ -382,8 +382,16 @@ describe('stockEventService', () => {
   describe('getHistory', () => {
     it('returns events in recordedAt ascending order', async () => {
       const product = await makeProduct();
-      await stockEventService.addStock({ productId: product.id, quantity: 10 });
-      await stockEventService.removeStock({ productId: product.id, quantity: 3 });
+      // Distinct recordedAt values: order between equal ones is not defined yet (#47).
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2026-09-01T10:00:00.000Z'));
+        await stockEventService.addStock({ productId: product.id, quantity: 10 });
+        vi.setSystemTime(new Date('2026-09-01T10:00:01.000Z'));
+        await stockEventService.removeStock({ productId: product.id, quantity: 3 });
+      } finally {
+        vi.useRealTimers();
+      }
       const history = await stockEventService.getHistory(product.id);
       expect(history).toHaveLength(2);
       expect(history[0].type).toBe('ADD');

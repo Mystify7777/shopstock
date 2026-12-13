@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import Dexie from 'dexie';
 import { createDatabase } from '../data/db/schema.js';
 import { createProductRepository } from '../data/repositories/productRepository.js';
@@ -30,9 +30,18 @@ beforeEach(() => {
   stockService = createStockEventService(createStockEventRepository(db), productRepository);
 });
 afterEach(async () => {
+  vi.useRealTimers();
   if (db.isOpen()) db.close();
   await db.delete();
 });
+
+// updatedAt has millisecond resolution and the queued patch carries only what changed, so two
+// writes in the same millisecond leave it out. Tests that expect it move the clock between writes.
+// Only Date is faked: fake-indexeddb keeps its real scheduling.
+function clockAt(second) {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date(Date.UTC(2026, 11, 4, 10, 0, second)));
+}
 
 const productEntries = async () => (await db.syncQueue.orderBy('localId').toArray()).filter((e) => e.entityType === 'product');
 
@@ -90,7 +99,9 @@ describe('editing from the form sends only what changed', () => {
   });
 
   it('changing only the notes queues id, notes, updatedAt and nothing else', async () => {
+    clockAt(0);
     const product = await richProduct();
+    clockAt(1);
     const { patch, errors } = await saveEdit(product, { notes: 'Now with notes' });
     expect(errors).toEqual([]);
     expect(patch).toEqual({ notes: 'Now with notes' });
@@ -112,7 +123,9 @@ describe('editing from the form sends only what changed', () => {
   });
 
   it('changing a tracked and an untracked field together sends exactly those two, with the tracked one stamped', async () => {
+    clockAt(0);
     const product = await richProduct();
+    clockAt(1);
     const { patch } = await saveEdit(product, { sellingPrice: '12', unitId: 'unit-2' });
     expect(patch).toEqual({ sellingPrice: 12, unitId: 'unit-2' });
 
@@ -130,7 +143,9 @@ describe('editing from the form sends only what changed', () => {
   });
 
   it('removing a tag changes only the tags, and queues a change event for it', async () => {
+    clockAt(0);
     const product = await richProduct();
+    clockAt(1);
     await saveEdit(product, { tagIds: [] });
     const [entry] = await productEntries();
     expect(Object.keys(entry.payload).sort()).toEqual(['fieldMutations', 'id', 'tagIds', 'updatedAt']);
@@ -149,10 +164,13 @@ describe('editing from the form sends only what changed', () => {
 
 describe('the patch is applied to the product as stored now, not to the copy the form holds', () => {
   it('a field another tab changed after the form opened survives an edit of a different field, locally and on the wire', async () => {
+    clockAt(0);
     const product = await richProduct(); // the form's copy: unit-1, notes 'Best seller'
+    clockAt(1);
     await productService.applyProductEdit(product.id, { unitId: 'unit-other-tab' }); // another tab, meanwhile
     await db.syncQueue.clear();
 
+    clockAt(2);
     await saveEdit(product, { notes: 'Edited from the older form' }); // the form still thinks the unit is unit-1
     expect(await db.products.get(product.id)).toMatchObject({ notes: 'Edited from the older form', unitId: 'unit-other-tab' });
     const [entry] = await productEntries();

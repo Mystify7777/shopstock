@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createDatabase } from '../db/schema.js';
 import {
   createStockEventRepository,
@@ -143,10 +143,18 @@ describe('stockEventRepository', () => {
 
     it('returns multiple events in recordedAt ascending order', async () => {
       const product = await seedProduct(db);
-      // Commit two events; even if they get the same ms timestamp in tests,
-      // the order in the DB must be stable ascending.
-      const { updatedProduct } = await commitAddEvent(repo, product, 10);
-      const removeEvent = makeRemoveEvent(product.id, 3);
+      // Distinct recordedAt values: order between equal ones is not defined yet (#47).
+      vi.useFakeTimers({ toFake: ['Date'] });
+      let updatedProduct;
+      let removeEvent;
+      try {
+        vi.setSystemTime(new Date('2026-09-01T10:00:00.000Z'));
+        ({ updatedProduct } = await commitAddEvent(repo, product, 10));
+        vi.setSystemTime(new Date('2026-09-01T10:00:01.000Z'));
+        removeEvent = makeRemoveEvent(product.id, 3);
+      } finally {
+        vi.useRealTimers();
+      }
       const { nextQuantity: nq, appliedQuantity: aq } =
         applyStockEvent(updatedProduct.quantity, removeEvent);
       await repo.commit({

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createDatabase } from '../data/db/schema.js';
 import { createProductRepository } from '../data/repositories/productRepository.js';
 import { createStockEventRepository } from '../data/repositories/stockEventRepository.js';
@@ -50,8 +50,15 @@ describe('getCostSummary', () => {
   it('some additions have no cost: partial, and the counts say how much the average covers', async () => {
     const product = await newProduct();
     await add(product.id, 20, 50);
-    await add(product.id, 10, 55);
-    await add(product.id, 5, null);
+    // "Latest cost" needs distinct recordedAt values (#47).
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 1000 });
+    try {
+      await add(product.id, 10, 55);
+      vi.setSystemTime(Date.now() + 1000);
+      await add(product.id, 5, null);
+    } finally {
+      vi.useRealTimers();
+    }
     const summary = await service.getCostSummary(product.id);
     expect(summary.coverage).toBe('partial');
     expect(summary).toMatchObject({ knownCostQuantity: 30, totalQuantity: 35, latestCost: 55 });
