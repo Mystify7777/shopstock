@@ -51,9 +51,9 @@ describe('Dexie schema — the current schema opens correctly', () => {
     );
   });
 
-  it('is version 2 (version 1 plus the settings table)', async () => {
+  it('is version 3 (version 3 adds only a data upgrade)', async () => {
     await db.open();
-    expect(db.verno).toBe(2);
+    expect(db.verno).toBe(3);
   });
 });
 
@@ -256,7 +256,7 @@ describe('Dexie schema — upgrading a version(1) database to version(2)', () =>
     await new Dexie(DB_NAME).delete();
   });
 
-  it('keeps every existing row, adds an empty settings table, and ends at version 2', async () => {
+  it('keeps every existing row, adds an empty settings table, and ends at the current version', async () => {
     const old = new Dexie(DB_NAME);
     old.version(1).stores(V1_STORES);
     await old.open();
@@ -269,7 +269,7 @@ describe('Dexie schema — upgrading a version(1) database to version(2)', () =>
     upgraded = createDatabase();
     await upgraded.open();
 
-    expect(upgraded.verno).toBe(2);
+    expect(upgraded.verno).toBe(3);
     expect((await upgraded.products.get('p1')).name).toBe('Parle-G');
     expect((await upgraded.categories.get('c1')).name).toBe('Snacks');
     expect(await upgraded.syncQueue.count()).toBe(1);

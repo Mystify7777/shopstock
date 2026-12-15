@@ -38,8 +38,16 @@ describe('getCostSummary', () => {
 
   it('every addition has a cost: complete, with the weighted average and the latest cost', async () => {
     const product = await newProduct();
-    await add(product.id, 20, 50);
-    await add(product.id, 10, 55);
+    // "Latest cost" needs distinct recordedAt values (#47).
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-09-01T10:00:00.000Z'));
+      await add(product.id, 20, 50);
+      vi.setSystemTime(new Date('2026-09-01T10:00:01.000Z'));
+      await add(product.id, 10, 55);
+    } finally {
+      vi.useRealTimers();
+    }
     const summary = await service.getCostSummary(product.id);
     expect(summary.coverage).toBe('complete');
     expect(summary.averageKnownCost).toBeCloseTo(51.6667, 4);

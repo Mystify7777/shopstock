@@ -24,8 +24,8 @@
 //                genuine retry with a now-stale expectedCurrentQuantity
 //                still succeeds as a no-op rather than being wrongly
 //                rejected
-//   Concurrency: expectedCurrentQuantity mismatch -> QUANTITY_CONSISTENCY_CONFLICT,
-//                and the rejected request causes no mutation
+//   Concurrency: server commit order (#39); the full rule is covered in
+//                stockEventRule.test.js
 //   Reversal:    a reversal's quantity is validated against (not merely
 //                trusted from) the original's stored appliedQuantity;
 //                a mismatched reversal quantity is rejected; a
@@ -212,7 +212,7 @@ describe('stock-events resource', () => {
   });
 
   describe('PUT /api/stock-events/:id -- optimistic concurrency', () => {
-    test('rejects when expectedCurrentQuantity does not match the actual quantity', async () => {
+    test('a stale expectedCurrentQuantity alone does not reject an ADD (server commit order, #39)', async () => {
       await seedProduct('prod-1', OWNER_A, 10);
 
       const res = await request(testApp())
@@ -220,14 +220,8 @@ describe('stock-events resource', () => {
         .set(authHeader(OWNER_A))
         .send({ productId: 'prod-1', type: 'ADD', quantity: 5, recordedAt: '2026-09-02T14:30:00.000Z', expectedCurrentQuantity: 999 });
 
-      assert.equal(res.status, 409);
-      assert.equal(res.body.error.code, 'QUANTITY_CONSISTENCY_CONFLICT');
-
-      const product = await Product.findById('prod-1').lean();
-      assert.equal(product.quantity, 10);
-
-      const count = await StockEvent.countDocuments({});
-      assert.equal(count, 0);
+      assert.equal(res.status, 200);
+      assert.equal((await Product.findById('prod-1').lean()).quantity, 15);
     });
   });
 
@@ -777,14 +771,14 @@ describe('stock-events resource', () => {
       assert.equal((await Product.findById('prod-1').lean()).quantity, 5);
     });
 
-    test('competing reversal with a stale expectedCurrentQuantity is rejected by the concurrency check FIRST (QUANTITY_CONSISTENCY_CONFLICT) -- documents precedence, still no mutation', async () => {
+    test('a competing reversal with a stale expectedCurrentQuantity is told ALREADY_REVERSED: reversal checks run before the quantity rule', async () => {
       await seedProduct('prod-1', OWNER_A, 5);
       await put('evt-remove', REMOVE);
       await put('evt-reversal-a', reversalWire({ id: 'evt-reversal-a' }));
 
       const loser = await put('evt-reversal-b', reversalWire({ id: 'evt-reversal-b' })); // expected 2, actual 5
       assert.equal(loser.status, 409);
-      assert.equal(loser.body.error.code, 'QUANTITY_CONSISTENCY_CONFLICT');
+      assert.equal(loser.body.error.code, 'ALREADY_REVERSED');
       assert.equal((await StockEvent.findById('evt-remove').lean()).reversedBy, 'evt-reversal-a');
     });
 

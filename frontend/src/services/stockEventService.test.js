@@ -244,8 +244,16 @@ describe('stockEventService', () => {
 
     it('returns the most recently recorded cost', async () => {
       const product = await makeProduct();
-      await stockEventService.addStock({ productId: product.id, quantity: 10, costPerUnit: 50 });
-      await stockEventService.addStock({ productId: product.id, quantity: 5, costPerUnit: 55 });
+      // Distinct recordedAt values: "latest" is not defined between equal ones yet (#47).
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2026-09-01T10:00:00.000Z'));
+        await stockEventService.addStock({ productId: product.id, quantity: 10, costPerUnit: 50 });
+        vi.setSystemTime(new Date('2026-09-01T10:00:01.000Z'));
+        await stockEventService.addStock({ productId: product.id, quantity: 5, costPerUnit: 55 });
+      } finally {
+        vi.useRealTimers();
+      }
       const cost = await stockEventService.getLatestKnownCost(product.id);
       expect(cost).toBe(55);
     });

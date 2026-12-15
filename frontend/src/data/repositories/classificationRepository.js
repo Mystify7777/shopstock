@@ -282,7 +282,10 @@ export function createClassificationRepository(db) {
             continue;
           }
           await table.add(classification);
-          await db.syncQueue.add(buildSyncEntry(type, classification));
+          // `seed: true` rides on the queued upload only, never on the stored record: the
+          // server then inserts it if absent and never overwrites a rename or archive.
+          const entry = buildSyncEntry(type, classification);
+          await db.syncQueue.add({ ...entry, payload: { ...classification, seed: true } });
           names.add(key);
           added += 1;
         }

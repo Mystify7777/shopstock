@@ -53,5 +53,10 @@ const stockEventSchema = new mongoose.Schema(
 // listing filtered by product, and looking up a specific event by
 // {_id, ownerId} for the idempotency/reversal-target checks.
 stockEventSchema.index({ ownerId: 1, productId: 1, recordedAt: 1 });
+// At most one reversal per original event.
+stockEventSchema.index(
+  { ownerId: 1, reversalOf: 1 },
+  { unique: true, partialFilterExpression: { reversalOf: { $type: 'string' } } }
+);
 
 export const StockEvent = mongoose.model('StockEvent', stockEventSchema, 'stockEvents');

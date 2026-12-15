@@ -97,6 +97,31 @@ function computeQuantityMutation(type, quantity, currentQuantity) {
  * @param {import('mongoose').Model} StockEventModel
  * @param {import('mongoose').Model} ProductModel
  */
+/**
+ * Whether a REMOVE may apply to the quantity the server holds now. An accepted event must
+ * take effect by the same amount here as on the device that made it, because a later
+ * reversal sends that device's appliedQuantity:
+ *   - over-removal on the device (quantity > expected): only if the server still holds
+ *     exactly the quantity the user confirmed against;
+ *   - otherwise, and for any reversal of an ADD: only if it fits. Never clamped.
+ * ADDs always apply.
+ *
+ * @throws {AppError} QUANTITY_CONSISTENCY_CONFLICT
+ */
+function assertQuantityAllowed({ type, quantity, expectedCurrentQuantity }, current, isReversal) {
+  if (type !== 'REMOVE') return;
+
+  const confirmedOverRemoval = !isReversal && quantity > expectedCurrentQuantity;
+  const allowed = confirmedOverRemoval ? current === expectedCurrentQuantity : current >= quantity;
+  if (!allowed) {
+    throw new AppError(
+      'QUANTITY_CONSISTENCY_CONFLICT',
+      `Cannot remove ${quantity}: the device expected ${expectedCurrentQuantity} ` +
+        `but the product's quantity is ${current}.`
+    );
+  }
+}
+
 export function createStockEventService(StockEventModel, ProductModel) {
   /**
    * List stock events for a product, ownership-scoped, chronological.
@@ -164,41 +189,6 @@ export function createStockEventService(StockEventModel, ProductModel) {
         }
 
         // Step 3 -- optimistic concurrency.
-        if (product.quantity !== validated.expectedCurrentQuantity) {
-          throw new AppError(
-            'QUANTITY_CONSISTENCY_CONFLICT',
-            `Expected current quantity ${validated.expectedCurrentQuantity}, ` +
-              `but the product's actual quantity is ${product.quantity}.`
-          );
-        }
-
-        // Step 4 -- reversal validation, if applicable. Server-derived
-        // authority: the original's stored appliedQuantity is what gets
-        // validated against, not merely referenced -- see the module
-        // header and the locked contract's Decision 3.
-        //
-        // Three separate invariants are enforced here, all required for
-        // a reversal to actually BE a reversal rather than an
-        // unrelated event that happens to reference another one's id:
-        //   (a) same product -- a reversal that targets a DIFFERENT
-        //       product than the original event would mutate the wrong
-        //       product's inventory while marking the original's
-        //       reversedBy, corrupting the historical relationship
-        //       between the two events (caught in review; there was no
-        //       check for this at all originally).
-        //   (b) opposite type -- reversing an ADD must submit a REMOVE,
-        //       and vice versa, mirroring reversal.js's own domain
-        //       contract exactly (createReversalEvent() always flips
-        //       the type). Checking quantity alone is NOT sufficient: a
-        //       same-type "reversal" with a matching quantity would
-        //       silently double the original movement instead of
-        //       undoing it -- caught in review; there was no check for
-        //       this at all originally, and it is arguably the more
-        //       dangerous of the two gaps, since it directly
-        //       manufactures or destroys inventory rather than merely
-        //       misattributing it to the wrong product.
-        //   (c) quantity equals the original's appliedQuantity -- see
-        //       above, already present.
         let originalEvent = null;
         if (validated.reversalOf) {
           originalEvent = await StockEventModel.findOne(
@@ -237,6 +227,11 @@ export function createStockEventService(StockEventModel, ProductModel) {
         }
 
         // Step 5 -- compute the mutation.
+        // Server commit order is authoritative (#39): a stale expected quantity alone is not a
+        // conflict. Reversal checks run first, so a losing concurrent reversal is told
+        // ALREADY_REVERSED rather than a quantity conflict.
+        assertQuantityAllowed(validated, product.quantity, originalEvent !== null);
+
         const { appliedQuantity, nextQuantity } = computeQuantityMutation(
           validated.type,
           validated.quantity,
@@ -302,6 +297,10 @@ export function createStockEventService(StockEventModel, ProductModel) {
       return result;
     } catch (err) {
       if (err && err.code === MONGO_DUPLICATE_KEY_ERROR_CODE) {
+        // The unique (ownerId, reversalOf) index is the database guard behind the check above.
+        if (err.keyPattern?.reversalOf) {
+          throw new AppError('ALREADY_REVERSED', 'This event has already been reversed.');
+        }
         throw new AppError(
           'CONFLICT',
           "This id is already in use by another owner's record."

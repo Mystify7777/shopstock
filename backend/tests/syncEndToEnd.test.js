@@ -171,15 +171,10 @@ describe('Phase 6G — real frontend sync chain against the real backend', () =>
     assert.equal(result.stopped, false);
     assert.ok(result.failed >= 1);
     const failed = await db.syncQueue.where('status').equals('failed').toArray();
-    // Which permanent code fires depends on server check ORDER: the
-    // expectedCurrentQuantity check (step 3) runs before reversal
-    // validation (step 4). Here the server has only the ADD applied, so
-    // the reversal's expected quantity is stale and the concurrency check
-    // rejects it first (409 QUANTITY_CONSISTENCY_CONFLICT). With a
-    // matching quantity it would be 404 NOT_FOUND (see the Phase 6F
-    // backend test). Both are permanent under the existing classifier.
+    // The server has only the ADD applied, so the reversed event is missing there:
+    // NOT_FOUND, which is permanent under the existing classifier.
     assert.ok(
-      failed.some((r) => /QUANTITY_CONSISTENCY_CONFLICT|NOT_FOUND/.test(r.lastError)),
+      failed.some((r) => /NOT_FOUND/.test(r.lastError)),
       `unexpected lastError values: ${JSON.stringify(failed.map((r) => r.lastError))}`
     );
     const before = await db.syncQueue.count();

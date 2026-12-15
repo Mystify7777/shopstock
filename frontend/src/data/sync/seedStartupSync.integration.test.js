@@ -118,6 +118,8 @@ describe('seeding while signed out', () => {
     expect(await db.syncQueue.count()).toBe(0);
     expect(server.accepted).toHaveLength(TOTAL);
     expect(server.accepted.map((r) => r.path.split('/').pop())).toEqual(queuedOrder);
+    // The server relies on this to insert defaults without overwriting existing records.
+    expect(server.accepted.every((r) => r.body.seed === true)).toBe(true);
     expect(new Set(server.accepted.map((r) => r.path.split('/')[2]))).toEqual(new Set(['units', 'categories', 'locations']));
     expect(server.accepted.find((r) => r.path.endsWith('/default-category-spices')).body).toMatchObject({ name: 'Spices', isDefault: true });
   });
