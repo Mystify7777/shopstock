@@ -14,6 +14,7 @@
 // without repository code interleaved into it.
 
 import Dexie from 'dexie';
+import { flagLegacySeedEntries } from './flagLegacySeedEntries.js';
 
 export const DB_NAME = 'shopstock';
 
@@ -72,6 +73,9 @@ export function createDatabase() {
   db.version(2).stores({
     settings: 'key'
   });
+
+  // version(3): no store changes. Marks already-queued default seed uploads (#39 slice 2).
+  db.version(3).stores({}).upgrade(flagLegacySeedEntries);
 
   return db;
 }

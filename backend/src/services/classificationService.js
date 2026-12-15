@@ -153,6 +153,10 @@ export function createClassificationService(Model) {
 
     const now = new Date();
 
+    if (rawPayload.seed === true) {
+      return insertIfAbsent(ownerId, urlId, { name, archived, isDefault, updatedAt: now });
+    }
+
     const setFields = { name, updatedAt: now };
     if (archived !== undefined) setFields.archived = archived;
     if (isDefault !== undefined) setFields.isDefault = isDefault;
@@ -185,6 +189,29 @@ export function createClassificationService(Model) {
           'CONFLICT',
           'This id is already in use by another owner\'s record.'
         );
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * A default-seed upload (#39): every new device sends the shipped names, so it must never
+   * change a record that already exists. Returns the stored record either way, which lets a
+   * duplicate leave the client's queue.
+   */
+  async function insertIfAbsent(ownerId, urlId, { name, archived = false, isDefault = true, updatedAt }) {
+    try {
+      return await Model.findOneAndUpdate(
+        { _id: urlId, ownerId },
+        { $setOnInsert: { _id: urlId, ownerId, name, archived, isDefault, updatedAt } },
+        { upsert: true, new: true, runValidators: true, timestamps: false }
+      ).lean();
+    } catch (err) {
+      if (err && err.code === MONGO_DUPLICATE_KEY_ERROR_CODE) {
+        // Two copies of the same seed can race to insert; the loser reads the winner.
+        const existing = await Model.findOne({ _id: urlId, ownerId }).lean();
+        if (existing) return existing;
+        throw new AppError('CONFLICT', 'This id is already in use by another owner\'s record.');
       }
       throw err;
     }

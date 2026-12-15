@@ -649,8 +649,8 @@ steps reopens a specific retry-breaking bug:**
 1. idempotency check       -- existing StockEvent for {_id, ownerId}?
                                YES -> return immediately, no mutation.
 2. load owned Product      -- {_id: productId, ownerId}. Missing -> NOT_FOUND.
-3. expectedCurrentQuantity check -- mismatch -> QUANTITY_CONSISTENCY_CONFLICT.
-4. reversal validation, if reversalOf present (see below)
+3. reversal validation, if reversalOf present (see below)
+4. quantity rule (see "Amendment (#39)" below) -> QUANTITY_CONSISTENCY_CONFLICT.
 5. compute appliedQuantity + nextQuantity
 6. insert StockEvent
 7. update Product.quantity
@@ -664,6 +664,20 @@ same event id and its now-stale `expectedCurrentQuantity` after a lost
 response, checking concurrency first would reject a request whose effects
 already fully committed — rejecting the exact retry behavior a reliable
 client is supposed to perform.
+
+**Amendment (#39): server commit order is authoritative.** This replaces the Phase 5E rule
+that any `expectedCurrentQuantity` mismatch is a conflict.
+
+| Event | Server behaviour |
+|---|---|
+| ADD, including a reversal of a REMOVE | apply |
+| REMOVE with `quantity > expected` (an over-removal on the device) | apply only if `current == expected` |
+| Any other REMOVE, including a reversal of an ADD | apply only if `current >= quantity`; never clamp |
+
+An accepted event therefore takes effect by the same amount on the server as on the device
+that made it, so that device's later reversal stays valid. Results still depend on arrival
+order when someone over-removes. A rejected event is not stored, so the same id can be sent
+again. A unique index on `(ownerId, reversalOf)` backs the one-reversal rule.
 
 **Reversal requires three separate server-side invariants, not merely
 "the original exists and isn't already reversed":**

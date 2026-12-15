@@ -29,6 +29,9 @@ export const DEFAULT_LOCATIONS = ['Counter', 'Shelf A1', 'Shelf A2', 'Back Room'
 
 const slug = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
 
+/** Key of the device-local settings row that records that seeding has run. */
+export const DEFAULTS_SEEDED_FLAG = 'classificationDefaultsSeeded';
+
 /**
  * The default records, in a stable order: [{ type, classification }].
  * @returns {Array<{ type: 'unit'|'category'|'location', classification: { id: string, name: string, archived: false, isDefault: true } }>}

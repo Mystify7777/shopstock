@@ -7,9 +7,12 @@
 //
 // This service only supplies the data; it holds no database logic.
 
-import { buildDefaultClassifications } from '../domain/classification/defaultClassifications.js';
+import {
+  buildDefaultClassifications,
+  DEFAULTS_SEEDED_FLAG
+} from '../domain/classification/defaultClassifications.js';
 
-export const DEFAULTS_SEEDED_FLAG = 'classificationDefaultsSeeded';
+export { DEFAULTS_SEEDED_FLAG };
 
 /**
  * @param {ReturnType<import('../data/repositories/classificationRepository.js').createClassificationRepository>} classificationRepository

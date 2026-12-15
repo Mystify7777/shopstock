@@ -3930,6 +3930,15 @@ so nothing touches the fixed action bar). Controls: dropping the archived marker
 a raw id for a missing record fails 4. **Not verified:** a real browser (how it looks and wraps),
 screen readers, long names on a narrow screen.
 
+### #39 slice 2 — default seeding never overwrites
+
+Seed uploads carry `seed: true`; the server inserts them only if absent and returns the stored
+record. Dexie `version(3)` flags seed entries already queued, under four conditions (see
+`flagLegacySeedEntries.js`, including its one known residual). Names already overwritten on
+the server are not recoverable, and a browser on the old cached app can overwrite until it
+updates. Not verified: Atlas, a real browser upgrade, or rolling back to the older client
+after the database is at version 3.
+
 ### CI — two clock-dependent tests
 
 CI run 10 (`8d3ae88`) failed in `productFormModel.integration.test.js`: two writes in one
@@ -3941,6 +3950,14 @@ Verification is recorded on the CI run for the commit; a local pass is not a CI 
 Follow-up, same cause: five tests that had not yet failed in CI (three in the form integration
 test, one repository ordering test, one latest-cost test) now set the clock between writes.
 Found by running the suite with `Date` frozen. Assertions are unchanged.
+
+### #39 slice 1 — stock events follow server commit order
+
+A stale `expectedCurrentQuantity` no longer rejects an event by itself (ARCHITECTURE.md,
+"Amendment (#39)"). Reversal checks now run before the quantity rule. A unique partial index
+on `(ownerId, reversalOf)` was added. Two backend tests that encoded the old rule were changed
+on purpose. No frontend code changed. Not verified: Atlas, including building the new index
+on existing data.
 
 ## Phase 8 — Export + PWA polish + hardening — NOT STARTED
 
@@ -3958,3 +3975,9 @@ Found by running the suite with `Date` frozen. Assertions are unchanged.
 1. Average known cost = all-time recorded-cost additions.
 2. Reversal events are themselves reversible.
 3. Photos: IndexedDB blob locally, free-tier object storage on sync.
+
+## CI — latest-cost tests
+
+Two latest-cost tests depended on distinct `recordedAt` values without setting the clock. One
+frozen-clock run had missed them, because equal timestamps resolve by random id; ten repeated
+runs found them. Test-only; assertions unchanged.
