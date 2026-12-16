@@ -497,16 +497,17 @@ describe('product-change-events resource', () => {
       assert.ok([404, 409].includes(collision.status));
     });
 
-    test('PUT response accepted uses a fresh Product read: a Product LWW write landing between the validation read and the insert is reflected', async () => {
+    test('PUT response accepted uses a fresh Product read: a Product LWW write landing between the validation read and the commit is reflected', async () => {
       await seedProduct('prod-1', OWNER_A);
       // Deterministic interleaving: the Product's LWW state is updated
       // right after the event insert commits, i.e. after the earlier
       // validation read but before the response is computed.
       const racingEventModel = {
+        collection: ProductChangeEvent.collection,
         find: ProductChangeEvent.find.bind(ProductChangeEvent),
         findOne: ProductChangeEvent.findOne.bind(ProductChangeEvent),
-        create: async (doc) => {
-          const created = await ProductChangeEvent.create(doc);
+        create: async (docs, options) => {
+          const created = await ProductChangeEvent.create(docs, options);
           await setStamp('sellingPrice', TS, 'evt-1');
           return created;
         }

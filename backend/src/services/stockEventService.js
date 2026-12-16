@@ -56,7 +56,7 @@
 // and returning immediately if so, makes retries safe regardless of how
 // stale the retried expectedCurrentQuantity has become.
 
-import mongoose from 'mongoose';
+import { runLoggedWrite } from './loggedWrite.js';
 import { AppError } from '../middleware/AppError.js';
 import { assertIdentityAgreement, assertValidStockEventPayload } from './stockEventValidation.js';
 
@@ -161,11 +161,9 @@ export function createStockEventService(StockEventModel, ProductModel) {
     assertIdentityAgreement(urlId, rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload) ? rawPayload.id : undefined);
     const validated = assertValidStockEventPayload(rawPayload);
 
-    const session = await mongoose.startSession();
     try {
-      let result;
-
-      await session.withTransaction(async () => {
+      return await runLoggedWrite(ownerId, async (session) => {
+        let result;
         // Step 1 -- idempotency check, FIRST, before anything else that
         // could reject a request whose effects already committed.
         const existing = await StockEventModel.findOne(
@@ -175,7 +173,7 @@ export function createStockEventService(StockEventModel, ProductModel) {
         ).lean();
         if (existing) {
           result = existing;
-          return; // no further checks, no mutation -- genuine no-op retry
+          return { result }; // no further checks, no mutation -- genuine no-op retry
         }
 
         // Step 2 -- load owned Product.
@@ -291,10 +289,10 @@ export function createStockEventService(StockEventModel, ProductModel) {
           }
         }
 
-        result = eventDoc;
+        const changed = [[StockEventModel, urlId], [ProductModel, validated.productId]];
+        if (originalEvent) changed.push([StockEventModel, originalEvent._id]);
+        return { result: eventDoc, changed };
       });
-
-      return result;
     } catch (err) {
       if (err && err.code === MONGO_DUPLICATE_KEY_ERROR_CODE) {
         // The unique (ownerId, reversalOf) index is the database guard behind the check above.
@@ -307,8 +305,6 @@ export function createStockEventService(StockEventModel, ProductModel) {
         );
       }
       throw err;
-    } finally {
-      await session.endSession();
     }
   }
 

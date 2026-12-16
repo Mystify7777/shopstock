@@ -18,7 +18,9 @@ import { test, describe, before, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { connectTestDb, clearTestDb, disconnectTestDb } from './helpers/testDb.js';
 import { createProductService } from '../src/services/productService.js';
+import { createStockEventService } from '../src/services/stockEventService.js';
 import { Product } from '../src/models/productModel.js';
+import { StockEvent } from '../src/models/stockEventModel.js';
 
 const OWNER = 'owner-a-id';
 const ID = 'prod-race';
@@ -35,30 +37,6 @@ async function seed() {
   });
 }
 
-function makeGate() {
-  let open;
-  const promise = new Promise((r) => { open = r; });
-  return { promise, open };
-}
-
-// Model wrapper: stale pre-read, gated write.
-function staleModel(staleSnapshot, gate, onWritten) {
-  return {
-    find: Product.find.bind(Product),
-    findOne: () => ({ lean: async () => structuredClone(staleSnapshot) }),
-    findOneAndUpdate: (...args) => {
-      const query = (async () => {
-        await gate.promise;
-        const doc = await Product.findOneAndUpdate(...args).lean();
-        onWritten?.();
-        return doc;
-      })();
-      return { lean: () => query };
-    }
-  };
-}
-
-// .lean() returns Map fields as plain objects; tolerate either shape.
 const ft = (doc, key) => (doc.fieldTimestamps instanceof Map ? doc.fieldTimestamps.get(key) : doc.fieldTimestamps?.[key]);
 const ftCount = (doc) => (doc.fieldTimestamps instanceof Map ? doc.fieldTimestamps.size : Object.keys(doc.fieldTimestamps ?? {}).length);
 
@@ -67,63 +45,64 @@ const price = (value, timestamp, eventId) => ({
   fieldMutations: { sellingPrice: { timestamp, eventId } }
 });
 
-describe('Phase 6E-1c — stale pre-read cannot roll back LWW state', () => {
+// #39 slice 3: every product write now runs in a transaction that first takes the owner's
+// revision counter, so two writers can no longer interleave between a read and a write. The
+// earlier tests forced that interleaving with stubbed models and cannot exist any more. Their
+// intent (a concurrent request must not roll back LWW state or quantity) is covered here by
+// real concurrent requests, in both start orders.
+describe('Phase 6E-1c — concurrent writes cannot roll back LWW state', () => {
   before(connectTestDb);
   beforeEach(async () => { await clearTestDb(); await seed(); });
   after(disconnectTestDb);
 
-  async function race(firstWrites, secondWrites) {
-    const stale = await Product.findById(ID).lean();
-    const gateFirst = makeGate();
-    const gateSecond = makeGate();
-    const first = createProductService(staleModel(stale, gateFirst, () => gateSecond.open()));
-    const second = createProductService(staleModel(stale, gateSecond));
-    // Both requests start (and complete their stale pre-read) before either write commits.
-    const p1 = first.upsert(OWNER, ID, firstWrites);
-    const p2 = second.upsert(OWNER, ID, secondWrites);
-    await new Promise((r) => setImmediate(r));
-    gateFirst.open(); // first commits, which then opens the second's gate
-    await Promise.all([p1, p2]);
-    return Product.findById(ID).lean();
-  }
+  const both = (first, second) => Promise.all([
+    createProductService(Product).upsert(OWNER, ID, first),
+    createProductService(Product).upsert(OWNER, ID, second)
+  ]);
+  const bothOrders = async (run) => {
+    for (const reversed of [false, true, false, true]) {
+      await clearTestDb();
+      await seed();
+      await run(reversed);
+    }
+  };
 
-  test('T3 commits first, stale T2 commits second -> T3 survives', async () => {
-    const stored = await race(price(300, T3, 'evt-t3'), price(200, T2, 'evt-t2'));
-    assert.equal(stored.sellingPrice, 300);
-    assert.equal(ft(stored, 'sellingPrice').eventId, 'evt-t3');
-    assert.equal(ft(stored, 'sellingPrice').timestamp.toISOString(), T3);
+  test('concurrent price writes: the later timestamp wins whichever request starts first', async () => {
+    await bothOrders(async (reversed) => {
+      const t3 = price(300, T3, 'evt-t3');
+      const t2 = price(200, T2, 'evt-t2');
+      await (reversed ? both(t2, t3) : both(t3, t2));
+      const stored = await Product.findById(ID).lean();
+      assert.equal(stored.sellingPrice, 300);
+      assert.equal(ft(stored, 'sellingPrice').eventId, 'evt-t3');
+      assert.equal(ft(stored, 'sellingPrice').timestamp.toISOString(), T3);
+    });
   });
 
-  test('T2 commits first, T3 commits second -> T3 wins', async () => {
-    const stored = await race(price(200, T2, 'evt-t2'), price(300, T3, 'evt-t3'));
-    assert.equal(stored.sellingPrice, 300);
-    assert.equal(ft(stored, 'sellingPrice').eventId, 'evt-t3');
+  test('concurrent writes to different fields both survive', async () => {
+    await bothOrders(async (reversed) => {
+      const name = { name: 'Newer Name', fieldMutations: { name: { timestamp: T3, eventId: 'evt-name' } } };
+      const notes = { notes: 'a note' };
+      await (reversed ? both(notes, name) : both(name, notes));
+      const stored = await Product.findById(ID).lean();
+      assert.equal(stored.name, 'Newer Name');
+      assert.equal(stored.notes, 'a note');
+      assert.equal(ft(stored, 'name').eventId, 'evt-name');
+    });
   });
 
-  test('a stale snapshot cannot roll back a field a concurrent request already changed', async () => {
-    // First commits a name change (untracked-by-second); second only touches
-    // notes from the same stale snapshot and must not restore the old name.
-    const stored = await race(
-      { name: 'Newer Name', fieldMutations: { name: { timestamp: T3, eventId: 'evt-name' } } },
-      { notes: 'a note' }
-    );
-    assert.equal(stored.name, 'Newer Name');
-    assert.equal(stored.notes, 'a note');
-    assert.equal(ft(stored, 'name').eventId, 'evt-name');
-  });
-
-  test('a concurrent stock-event quantity change between pre-read and write is preserved', async () => {
-    const stale = await Product.findById(ID).lean(); // quantity 0
-    const gate = makeGate();
-    const svc = createProductService(staleModel(stale, gate));
-    const p = svc.upsert(OWNER, ID, price(150, T2, 'evt-t2'));
-    await new Promise((r) => setImmediate(r));
-    await Product.updateOne({ _id: ID }, { $set: { quantity: 7 } }); // stock event lands
-    gate.open();
-    await p;
-    const stored = await Product.findById(ID).lean();
-    assert.equal(stored.quantity, 7);
-    assert.equal(stored.sellingPrice, 150);
+  test('a stock event committing at the same time as a product write keeps its quantity', async () => {
+    await bothOrders(async (reversed) => {
+      const stock = () => createStockEventService(StockEvent, Product).processEvent(OWNER, 'evt-stock', {
+        id: 'evt-stock', productId: ID, type: 'ADD', quantity: 7, expectedCurrentQuantity: 0,
+        costPerUnit: null, purchaseDate: '2026-09-14', recordedAt: T2, comment: null, reversalOf: null, reversedBy: null
+      });
+      const edit = () => createProductService(Product).upsert(OWNER, ID, price(150, T2, 'evt-t2'));
+      await Promise.all(reversed ? [edit(), stock()] : [stock(), edit()]);
+      const stored = await Product.findById(ID).lean();
+      assert.equal(stored.quantity, 7);
+      assert.equal(stored.sellingPrice, 150);
+    });
   });
 
   test('createdAt and untouched fields are preserved from the live document', async () => {

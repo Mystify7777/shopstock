@@ -24,6 +24,8 @@
 //   - authentication (requireAuth middleware's job -- req.user.id is
 //     assumed already verified by the time ownerId reaches here)
 
+import { isDeepStrictEqual } from 'node:util';
+import { runLoggedWrite } from './loggedWrite.js';
 import { AppError } from '../middleware/AppError.js';
 
 const MONGO_DUPLICATE_KEY_ERROR_CODE = 11000;
@@ -85,6 +87,9 @@ function assertValidPayload(payload) {
  *
  * @param {import('mongoose').Model} Model
  */
+const sameExceptUpdatedAt = ({ updatedAt: _a, ...before }, { updatedAt: _b, ...after }) =>
+  isDeepStrictEqual(before, after);
+
 export function createClassificationService(Model) {
 
   /**
@@ -161,30 +166,32 @@ export function createClassificationService(Model) {
     if (archived !== undefined) setFields.archived = archived;
     if (isDefault !== undefined) setFields.isDefault = isDefault;
 
+    return logged(ownerId, urlId, {
+      $set: setFields,
+      $setOnInsert: {
+        _id: urlId,
+        ownerId,
+        ...(archived === undefined ? { archived: false } : {}),
+        ...(isDefault === undefined ? { isDefault: false } : {})
+      }
+    });
+  }
+
+  /** Run one upsert through the change log. Unchanged apart from updatedAt means no write. */
+  async function logged(ownerId, urlId, update) {
     try {
-      const doc = await Model.findOneAndUpdate(
-        { _id: urlId, ownerId },
-        {
-          $set: setFields,
-          $setOnInsert: {
-            _id: urlId,
-            ownerId,
-            ...(archived === undefined ? { archived: false } : {}),
-            ...(isDefault === undefined ? { isDefault: false } : {})
-          }
-        },
-        { upsert: true, new: true, runValidators: true }
-      ).lean();
-      return doc;
+      return await runLoggedWrite(ownerId, async (session) => {
+        const before = await Model.findOne({ _id: urlId, ownerId }, null, { session }).lean();
+        const doc = await Model.findOneAndUpdate(
+          { _id: urlId, ownerId },
+          update,
+          { upsert: true, new: true, runValidators: true, timestamps: false, session }
+        ).lean();
+        if (before && sameExceptUpdatedAt(before, doc)) return { result: before };
+        return { result: doc, changed: [[Model, urlId]] };
+      });
     } catch (err) {
       if (err && err.code === MONGO_DUPLICATE_KEY_ERROR_CODE) {
-        // The (_id, ownerId) filter matched nothing -- either the id
-        // doesn't exist yet (fine, would insert) or it exists under a
-        // DIFFERENT owner (the case we're guarding against). A
-        // duplicate-key error on _id specifically means the latter:
-        // some document with this _id already exists and this filter
-        // didn't match it, so Mongo tried to insert a new one and
-        // collided. Never silently overwrite; never silently no-op.
         throw new AppError(
           'CONFLICT',
           'This id is already in use by another owner\'s record.'
@@ -200,21 +207,10 @@ export function createClassificationService(Model) {
    * duplicate leave the client's queue.
    */
   async function insertIfAbsent(ownerId, urlId, { name, archived = false, isDefault = true, updatedAt }) {
-    try {
-      return await Model.findOneAndUpdate(
-        { _id: urlId, ownerId },
-        { $setOnInsert: { _id: urlId, ownerId, name, archived, isDefault, updatedAt } },
-        { upsert: true, new: true, runValidators: true, timestamps: false }
-      ).lean();
-    } catch (err) {
-      if (err && err.code === MONGO_DUPLICATE_KEY_ERROR_CODE) {
-        // Two copies of the same seed can race to insert; the loser reads the winner.
-        const existing = await Model.findOne({ _id: urlId, ownerId }).lean();
-        if (existing) return existing;
-        throw new AppError('CONFLICT', 'This id is already in use by another owner\'s record.');
-      }
-      throw err;
-    }
+    // $setOnInsert only: an existing record is left exactly as it is, so nothing is logged.
+    return logged(ownerId, urlId, {
+      $setOnInsert: { _id: urlId, ownerId, name, archived, isDefault, updatedAt }
+    });
   }
 
   return { list, upsert };

@@ -665,6 +665,15 @@ response, checking concurrency first would reject a request whose effects
 already fully committed — rejecting the exact retry behavior a reliable
 client is supposed to perform.
 
+**Change log (#39 slice 3).** All writes to synced collections go through
+`services/loggedWrite.js`. In one transaction it increments the owner's counter
+(`changeCounters`), runs the caller's writes, reads the changed documents back and appends one
+`changes` entry `{ ownerId, rev, docs: [{ kind, docId, doc }] }` (kind = collection name, at most
+three docs). Work that changes nothing aborts the transaction, so a revision is never consumed
+without an entry and `head` is always reachable. Entries are immutable. The `(ownerId, rev)`
+index is unique; `(ownerId, docs.kind, docs.docId)` serves the backfill's "already logged?"
+lookup. Backfill runs only once every writer logs, one document per transaction.
+
 **Amendment (#39): server commit order is authoritative.** This replaces the Phase 5E rule
 that any `expectedCurrentQuantity` mismatch is a conflict.
 

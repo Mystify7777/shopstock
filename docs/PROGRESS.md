@@ -3959,6 +3959,26 @@ on `(ownerId, reversalOf)` was added. Two backend tests that encoded the old rul
 on purpose. No frontend code changed. Not verified: Atlas, including building the new index
 on existing data.
 
+### #39 slice 3 — per-owner change log (server only)
+
+Every write to a synced collection (products, stock events, change events, four classification
+lists) now runs through `runLoggedWrite`: one transaction takes the owner's next revision,
+does the writes and appends one `changes` entry holding the full post-write documents (at most
+three). `GET /api/changes?since&until&limit` serves it in pages of at most 500 entries or about
+1 MB, never splitting an entry. `npm run backfill:changes` logs documents that predate it.
+
+- Duplicates, existing-id seeds, rejected requests and upserts unchanged apart from `updatedAt`
+  abort the transaction: no revision is used, and the stored `updatedAt` is no longer bumped.
+- A write gives up after 5 attempts or 10 s with 500 `INTERNAL_ERROR`. A commit whose outcome is
+  unknown is retried as a commit; if it never resolves the write may have happened, never partly.
+- Writers are now serialised per owner, so the tests that forced a stale pre-read between a
+  read and a write were replaced by real concurrent requests (`productLwwConcurrency.test.js`),
+  and one stub in `productChangeEventRoutes.test.js` was adapted.
+- Largest entry the API allows: 0.83 MB (measured), against Vercel's 4.5 MB response limit.
+- Local numbers through the real write path (one node, not Atlas): 5 simultaneous writers p95
+  110 ms; 10 writers fail 2% (clean 500s, data consistent); 20 writers 18%.
+- **Not verified: Atlas.** The mandatory gate is open (see the PR). Nothing reads the log yet.
+
 ## Phase 8 — Export + PWA polish + hardening — NOT STARTED
 
 > Candidate items surfaced during 7I. **Not scoped and not committed to;** listed
