@@ -519,6 +519,36 @@ describe('change log', () => {
       assert.equal(await counter(), 1);
     });
 
+    // The failure seen in the stress harness, made exact: another transaction holds the owner's
+    // counter for the whole run, so the backfill gives up on every document. That is reported,
+    // changes nothing, and is never mistaken for "already logged"; a later run completes it.
+    test('a document the backfill gives up on is reported, left alone, and completed by the next run', async (t) => {
+      t.mock.method(console, 'error', () => {});
+      await legacy();
+      const before = await log();
+      const holder = await mongoose.startSession();
+      holder.startTransaction();
+      await ChangeCounter.findOneAndUpdate({ _id: A }, { $inc: { rev: 1 } }, { session: holder });
+
+      const reported = [];
+      let totals;
+      try {
+        totals = await backfillChanges([Product], { only: A, onFailure: (kind, id) => reported.push([kind, id]) });
+      } finally {
+        await holder.abortTransaction();
+        await holder.endSession();
+      }
+      assert.deepEqual(totals, { appended: 0, skipped: 1, failed: 1 }); // p1 was already logged
+      assert.deepEqual(reported, [['products', 'old-p']]);
+      assert.deepEqual(await log(), before); // nothing half-written
+      assert.equal(await counter(), 1);
+
+      assert.deepEqual(await backfillChanges([Product], { only: A }), { appended: 1, skipped: 1, failed: 0 });
+      const latest = (await log()).at(-1).docs[0];
+      assert.equal(latest.docId, 'old-p');
+      assert.equal(latest.doc.name, 'Old');
+    });
+
     test('a skip consumes no revision, so head stays reachable', async () => {
       await legacy();
       await backfillChanges();

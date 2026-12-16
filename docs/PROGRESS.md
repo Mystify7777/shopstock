@@ -3977,6 +3977,9 @@ three). `GET /api/changes?since&until&limit` serves it in pages of at most 500 e
 - Largest entry the API allows: 0.83 MB (measured), against Vercel's 4.5 MB response limit.
 - Local numbers through the real write path (one node, not Atlas): 5 simultaneous writers p95
   110 ms; 10 writers fail 2% (clean 500s, data consistent); 20 writers 18%.
+- The backfill checks "already logged?" once outside the transaction (entries are never deleted,
+  so a positive answer is final) and again inside it. A document it gives up on after its bounded
+  retries is reported (`onFailure`), left unlogged, and completed by the next run.
 - **Not verified: Atlas.** The mandatory gate is open (see the PR). Nothing reads the log yet.
 
 ## Phase 8 — Export + PWA polish + hardening — NOT STARTED

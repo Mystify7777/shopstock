@@ -12,7 +12,7 @@ import { Product } from '../models/productModel.js';
 import { Unit } from '../models/classificationModel.js';
 import { createClassificationService } from '../services/classificationService.js';
 import { createProductService } from '../services/productService.js';
-import { backfillChanges, SYNCED_MODELS } from '../scripts/backfillChanges.js';
+import { backfillChanges, backfillDocument, SYNCED_MODELS } from '../scripts/backfillChanges.js';
 
 const owner = (label) => `gate-${label}-${Date.now()}`;
 const normalise = (doc) => JSON.parse(JSON.stringify(doc));
@@ -56,15 +56,17 @@ export async function contention({ writers, total = 200 }) {
     for (let i = 0; i < total; i += writers) {
       await Promise.all(Array.from({ length: Math.min(writers, total - i) }, (_, k) => one(i + k)));
     }
-    attempts -= 0;
     times.sort((a, b) => a - b);
-    const result = {
+    const after = await state(ownerId);
+    return {
       writers, total, failed,
       p50Ms: Math.round(percentile(times, 0.5)), p95Ms: Math.round(percentile(times, 0.95)), maxMs: Math.round(times.at(-1)),
       attemptsPerCommit: +(attempts / total).toFixed(2),
-      consistent: (await state(ownerId)).counter === (await state(ownerId)).entries
+      // Correctness, whatever the timing: every request either committed completely or changed
+      // nothing, and the counter, the documents and the log agree.
+      consistent: after.counter === after.entries,
+      everyRequestCommittedOrChangedNothing: after.units === total - failed + 1 // +1: the warm-up write
     };
-    return result;
   } finally {
     ChangeCounter.findOneAndUpdate = real;
     await cleanup(ownerId);
@@ -96,7 +98,99 @@ export async function exhaustion() {
   return { ...outcome, elapsedMs, before, after, unchanged: isDeepStrictEqual(before, after) };
 }
 
-/** Backfill legacy documents while live writes hit the same documents; then check the log. */
+const deferred = () => {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
+};
+const within = (promise, label, ms = 10_000) =>
+  Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), ms))]);
+
+/** The newest logged version of every document of the owner, and the documents' own current state. */
+async function compareLogToState(ownerId, Model) {
+  const entries = await Change.find({ ownerId }).sort({ rev: 1 }).lean();
+  const latest = new Map();
+  for (const entry of entries) for (const d of entry.docs) latest.set(d.docId, { rev: entry.rev, doc: d.doc });
+  let stale = 0;
+  let unlogged = 0;
+  const unloggedIds = [];
+  for await (const stored of Model.find({ ownerId }).lean().cursor()) {
+    const logged = latest.get(stored._id);
+    if (!logged) { unlogged += 1; unloggedIds.push(stored._id); }
+    else if (!isDeepStrictEqual(normalise(logged.doc), normalise(stored))) stale += 1;
+  }
+  const counter = (await ChangeCounter.findById(ownerId).lean())?.rev ?? 0;
+  const gapFree = entries.every((e, i) => e.rev === i + 1) && counter === entries.length;
+  return { entries, stale, unlogged, unloggedIds, gapFree };
+}
+
+/**
+ * One backfill and one live write on the SAME document, interleaved in a fixed order with no
+ * timing: the party that goes first is held after its work and before its append (so it holds
+ * the owner's counter); the other starts only then, and the first is released only once the
+ * other has actually hit a write conflict on that counter.
+ *
+ * @param {{ first: 'backfill' | 'live' }} options
+ */
+export async function backfillRaceOrdered({ first }) {
+  const ownerId = owner(`ordered-${first}`);
+  const id = `${ownerId}-p`;
+  const now = new Date();
+  await Product.collection.insertOne({ _id: id, ownerId, name: 'Old', quantity: 0, archived: false, fieldTimestamps: {}, createdAt: now, updatedAt: now });
+  const products = createProductService(Product);
+
+  const paused = deferred();
+  const release = deferred();
+  const conflicted = deferred();
+  let heldOnce = false;
+  const realCreate = Change.create.bind(Change);
+  const realTake = ChangeCounter.findOneAndUpdate.bind(ChangeCounter);
+  // The first append of the run is the first party's: hold it there.
+  Change.create = async (...args) => {
+    if (!heldOnce) { heldOnce = true; paused.resolve(); await release.promise; }
+    return realCreate(...args);
+  };
+  // Tell us when somebody's attempt to take the counter loses a write conflict.
+  ChangeCounter.findOneAndUpdate = (...args) => {
+    const query = realTake(...args);
+    const then = query.then.bind(query);
+    query.then = (ok, fail) => then(ok, (err) => { if (heldOnce) conflicted.resolve(); return fail ? fail(err) : Promise.reject(err); });
+    return query;
+  };
+
+  try {
+    const backfill = () => backfillDocument(Product, ownerId, id);
+    const live = () => products.upsert(ownerId, id, { notes: 'Live' });
+    const firstRun = first === 'backfill' ? backfill() : live();
+    await within(paused.promise, 'the first party to reach its append');
+    const secondRun = first === 'backfill' ? live() : backfill();
+    await within(conflicted.promise, 'the second party to hit a conflict on the counter');
+    release.resolve();
+    const [firstResult, secondResult] = await Promise.all([firstRun, secondRun]);
+
+    const { entries, stale, unlogged, gapFree } = await compareLogToState(ownerId, Product);
+    const versions = entries.flatMap((e) => e.docs).map((d) => d.doc.notes ?? null);
+    return {
+      first, backfillAppended: first === 'backfill' ? firstResult : secondResult,
+      versions, entries: entries.length, stale, unlogged, gapFree
+    };
+  } finally {
+    release.resolve();
+    Change.create = realCreate;
+    ChangeCounter.findOneAndUpdate = realTake;
+    await cleanup(ownerId);
+  }
+}
+
+/**
+ * Stress: backfill while a live writer hammers the same documents with no pause. Timing decides
+ * how many documents the backfill gives up on after its bounded retries, so this asserts only
+ * what must hold under ANY timing:
+ *   - no document's newest log entry is older than its stored state (stale === 0);
+ *   - revisions have no gaps;
+ *   - every unlogged document is one the backfill reported as failed (none wrongly skipped).
+ * Then, with the live writer stopped, a second backfill must complete the job.
+ */
 export async function backfillRace({ documents = 150 }) {
   const ownerId = owner('backfill');
   const now = new Date();
@@ -113,24 +207,23 @@ export async function backfillRace({ documents = 150 }) {
       try { await products.upsert(ownerId, id, { notes: `live ${liveWrites}` }); liveWrites += 1; } catch { liveFailed += 1; }
     }
   })();
-  const totals = await backfillChanges([Product], { only: ownerId });
+  const givenUp = new Set();
+  const totals = await backfillChanges([Product], { only: ownerId, onFailure: (_kind, id) => givenUp.add(id) });
   running = false;
   await live;
 
-  const entries = await Change.find({ ownerId }).sort({ rev: 1 }).lean();
-  const latest = new Map();
-  for (const entry of entries) for (const d of entry.docs) latest.set(d.docId, d.doc);
-  let stale = 0;
-  let unlogged = 0;
-  for await (const stored of Product.find({ ownerId }).lean().cursor()) {
-    const logged = latest.get(stored._id);
-    if (!logged) unlogged += 1;
-    else if (!isDeepStrictEqual(normalise(logged), normalise(stored))) stale += 1;
-  }
-  const counter = (await ChangeCounter.findById(ownerId).lean())?.rev ?? 0;
-  const gapFree = entries.every((e, i) => e.rev === i + 1) && counter === entries.length;
+  const underLoad = await compareLogToState(ownerId, Product);
+  const wronglySkipped = underLoad.unloggedIds.filter((id) => !givenUp.has(id)).length;
+
+  const rerun = await backfillChanges([Product], { only: ownerId });
+  const finished = await compareLogToState(ownerId, Product);
   await cleanup(ownerId);
-  return { documents, backfill: totals, liveWrites, liveFailed, entries: entries.length, stale, unlogged, gapFree };
+  return {
+    documents, backfill: totals, liveWrites, liveFailed, entries: underLoad.entries.length,
+    stale: underLoad.stale, gapFree: underLoad.gapFree,
+    unlogged: underLoad.unlogged, givenUp: givenUp.size, wronglySkipped,
+    rerun, finished: { stale: finished.stale, unlogged: finished.unlogged, gapFree: finished.gapFree }
+  };
 }
 
 export function createGateRouter(authConfig) {
@@ -146,6 +239,7 @@ export function createGateRouter(authConfig) {
   };
   router.post('/contention', run((q) => contention({ writers: Math.min(Number(q.writers) || 1, 50), total: Math.min(Number(q.total) || 200, 400) })));
   router.post('/exhaustion', run(() => exhaustion()));
+  router.post('/backfill-ordered', run((q) => backfillRaceOrdered({ first: q.first === 'live' ? 'live' : 'backfill' })));
   router.post('/backfill-race', run((q) => backfillRace({ documents: Math.min(Number(q.documents) || 150, 500) })));
   return router;
 }
