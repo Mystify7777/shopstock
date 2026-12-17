@@ -16,26 +16,19 @@
 //                                    further checks, NO mutation.
 //     2. load owned Product      -- {_id: productId, ownerId}. Missing ->
 //                                    NOT_FOUND.
-//     3. expectedCurrentQuantity check -- product.quantity must match
-//                                    exactly. Mismatch ->
-//                                    QUANTITY_CONSISTENCY_CONFLICT.
-//     4. reversal validation, if reversalOf is present -- load original,
+//     3. reversal validation, if reversalOf is present -- load original,
 //        verify ownership, verify not already reversed, verify the
-//        SAME productId as the original (a reversal targeting a
-//        different product would corrupt the historical relationship
-//        between the two events), verify the OPPOSITE type of the
-//        original (reversing an ADD must submit REMOVE and vice versa --
-//        quantity matching alone is not sufficient, since a same-type
-//        "reversal" would double the original movement instead of
-//        undoing it), and verify payload.quantity ===
-//        original.appliedQuantity (server-derived authority, per the
-//        locked contract's Decision 3 -- the client's submitted
-//        quantity is validated against, NOT trusted over, the
-//        original's stored appliedQuantity). The same-product and
-//        opposite-type checks were added after a contract review caught
-//        their absence in an earlier version of this file -- both gaps
-//        would have let a malformed or malicious "reversal" mutate
-//        inventory instead of reversing it.
+//        SAME productId as the original, verify the OPPOSITE type, and
+//        verify payload.quantity === original.appliedQuantity. These
+//        checks make a reversal refer to the event it actually undoes.
+//     4. REMOVE quantity-consistency rule -- ADD is never rejected only
+//        because expectedCurrentQuantity is stale. A REMOVE that does
+//        not exceed the client's expected quantity is accepted when
+//        the server currently has at least the requested quantity. A
+//        client-confirmed over-removal (quantity > expectedCurrentQuantity)
+//        is accepted only when the server quantity still equals that
+//        expected quantity. REMOVE reversals are stricter: they must fit
+//        the current server quantity and are never clamped.
 //     5. compute appliedQuantity + nextQuantity (mirrors
 //        applyStockEvent.js exactly -- ADD adds in full; REMOVE clamps
 //        at 0 and appliedQuantity may be less than the requested
@@ -188,7 +181,7 @@ export function createStockEventService(StockEventModel, ProductModel) {
           throw new AppError('NOT_FOUND', 'Product not found.');
         }
 
-        // Step 3 -- optimistic concurrency.
+        // Step 3 -- reversal validation, when this event is a reversal.
         let originalEvent = null;
         if (validated.reversalOf) {
           originalEvent = await StockEventModel.findOne(
@@ -226,12 +219,14 @@ export function createStockEventService(StockEventModel, ProductModel) {
           }
         }
 
-        // Step 5 -- compute the mutation.
-        // Server commit order is authoritative (#39): a stale expected quantity alone is not a
-        // conflict. Reversal checks run first, so a losing concurrent reversal is told
-        // ALREADY_REVERSED rather than a quantity conflict.
+        // Step 4 -- REMOVE quantity consistency. expectedCurrentQuantity is not
+        // an exact-match precondition: ADD always proceeds, and a REMOVE is
+        // accepted according to the requested-vs-confirmed amount and the
+        // quantity the server holds now. Reversal validation above remains
+        // stricter and runs first (so a losing reversal is ALREADY_REVERSED).
         assertQuantityAllowed(validated, product.quantity, originalEvent !== null);
 
+        // Step 5 -- compute the mutation.
         const { appliedQuantity, nextQuantity } = computeQuantityMutation(
           validated.type,
           validated.quantity,
