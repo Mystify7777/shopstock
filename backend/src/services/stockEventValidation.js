@@ -9,9 +9,9 @@
 // SCOPE here and belongs in the transactional service, since those
 // checks only make sense inside the transaction's consistent view of
 // the data (see the locked Phase 5E contract's transaction ordering:
-// idempotency check first, then product load, then
-// expectedCurrentQuantity, then reversal validation, all inside one
-// session). expectedCurrentQuantity is not an exact-match requirement:
+// idempotency check first, then product load, reversal validation, and
+// finally the REMOVE quantity rule, all inside one session).
+// expectedCurrentQuantity is not an exact-match requirement:
 // ADD ignores staleness; REMOVE applies the server-side rules documented
 // in stockEventService.js.
 //
