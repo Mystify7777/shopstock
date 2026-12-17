@@ -58,6 +58,11 @@ describe('atlas gate harness (local run)', () => {
     assert.equal(r.gapFree, true);
     assert.equal(r.wronglySkipped, 0); // every unlogged document was reported as failed
     assert.ok(r.unlogged <= r.givenUp);
+    // The three numbers reconcile exactly: failed = givenUp = unlogged + rescued, and every rescued
+    // document's first log entry is a live write.
+    assert.equal(r.backfill.failed, r.givenUp);
+    assert.equal(r.givenUp, r.unlogged + r.rescued);
+    assert.equal(r.rescuedByLiveWrite, r.rescued);
     // With the live writer stopped, one more run completes the job.
     assert.equal(r.rerun.failed, 0);
     assert.deepEqual(r.finished, { stale: 0, unlogged: 0, gapFree: true });

@@ -151,10 +151,20 @@ export async function backfillRaceOrdered({ first }) {
     return realCreate(...args);
   };
   // Tell us when somebody's attempt to take the counter loses a write conflict.
+  // After that one conflict, the loser's further attempts wait until the first party has fully
+  // finished, so a slow commit cannot use up the loser's retry budget.
+  const firstDone = deferred();
+  let sawConflict = false;
   ChangeCounter.findOneAndUpdate = (...args) => {
     const query = realTake(...args);
     const then = query.then.bind(query);
-    query.then = (ok, fail) => then(ok, (err) => { if (heldOnce) conflicted.resolve(); return fail ? fail(err) : Promise.reject(err); });
+    query.then = (ok, fail) => {
+      const run = () => then(ok, (err) => {
+        if (heldOnce && !sawConflict) { sawConflict = true; conflicted.resolve(); }
+        return fail ? fail(err) : Promise.reject(err);
+      });
+      return sawConflict ? firstDone.promise.then(run) : run();
+    };
     return query;
   };
 
@@ -162,6 +172,7 @@ export async function backfillRaceOrdered({ first }) {
     const backfill = () => backfillDocument(Product, ownerId, id);
     const live = () => products.upsert(ownerId, id, { notes: 'Live' });
     const firstRun = first === 'backfill' ? backfill() : live();
+    firstRun.then(() => firstDone.resolve(), () => firstDone.resolve());
     await within(paused.promise, 'the first party to reach its append');
     const secondRun = first === 'backfill' ? live() : backfill();
     await within(conflicted.promise, 'the second party to hit a conflict on the counter');
@@ -215,6 +226,16 @@ export async function backfillRace({ documents = 150 }) {
   const underLoad = await compareLogToState(ownerId, Product);
   const wronglySkipped = underLoad.unloggedIds.filter((id) => !givenUp.has(id)).length;
 
+  // backfill.failed counts documents given up on; givenUp is the same documents by id; unlogged is
+  // the part of them that no live write logged afterwards. The rest were rescued: a live write to
+  // that document committed after the backfill gave up. Prove it from the log: the first entry of
+  // each rescued document must be a live write (the backfill never logged it).
+  const stillUnlogged = new Set(underLoad.unloggedIds);
+  const rescuedIds = [...givenUp].filter((id) => !stillUnlogged.has(id));
+  const firstEntry = new Map();
+  for (const entry of underLoad.entries) for (const d of entry.docs) if (!firstEntry.has(d.docId)) firstEntry.set(d.docId, d.doc);
+  const rescuedByLiveWrite = rescuedIds.filter((id) => String(firstEntry.get(id)?.notes ?? '').startsWith('live')).length;
+
   const rerun = await backfillChanges([Product], { only: ownerId });
   const finished = await compareLogToState(ownerId, Product);
   await cleanup(ownerId);
@@ -222,6 +243,7 @@ export async function backfillRace({ documents = 150 }) {
     documents, backfill: totals, liveWrites, liveFailed, entries: underLoad.entries.length,
     stale: underLoad.stale, gapFree: underLoad.gapFree,
     unlogged: underLoad.unlogged, givenUp: givenUp.size, wronglySkipped,
+    rescued: rescuedIds.length, rescuedByLiveWrite,
     rerun, finished: { stale: finished.stale, unlogged: finished.unlogged, gapFree: finished.gapFree }
   };
 }

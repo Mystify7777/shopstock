@@ -3980,6 +3980,10 @@ three). `GET /api/changes?since&until&limit` serves it in pages of at most 500 e
 - The backfill checks "already logged?" once outside the transaction (entries are never deleted,
   so a positive answer is final) and again inside it. A document it gives up on after its bounded
   retries is reported (`onFailure`), left unlogged, and completed by the next run.
+- The write's 10 s deadline now starts after the models are initialised (it used to start before,
+  so a slow cold start could use it up). `runLoggedWrite` takes `sleep` and `now` options for
+  tests only; `tests/loggedWrite.test.js` covers the retry rules with them. The two backfill/live
+  write race tests are event-driven (`tests/helpers/orderedRace.js`).
 - **Not verified: Atlas.** The mandatory gate is open (see the PR). Nothing reads the log yet.
 
 ## Phase 8 — Export + PWA polish + hardening — NOT STARTED
