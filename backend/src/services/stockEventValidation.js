@@ -4,14 +4,16 @@
 //
 // These functions validate SHAPE and STATIC field constraints only --
 // anything requiring a database lookup (product ownership/existence,
-// expectedCurrentQuantity match, reversal-target existence/already-
-// reversed/appliedQuantity check, idempotency) is explicitly OUT OF
+// REMOVE quantity-consistency checks, reversal-target existence/already-
+// reversed/appliedQuantity checks, and idempotency) is explicitly OUT OF
 // SCOPE here and belongs in the transactional service, since those
 // checks only make sense inside the transaction's consistent view of
 // the data (see the locked Phase 5E contract's transaction ordering:
 // idempotency check first, then product load, then
 // expectedCurrentQuantity, then reversal validation, all inside one
-// session).
+// session). expectedCurrentQuantity is not an exact-match requirement:
+// ADD ignores staleness; REMOVE applies the server-side rules documented
+// in stockEventService.js.
 //
 // Field constraints mirror frontend/src/domain/stock/stockEventFactory.js
 // exactly -- verified against createAddStockEvent(), createRemoveStockEvent(),
