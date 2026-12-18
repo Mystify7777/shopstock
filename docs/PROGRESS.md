@@ -3977,7 +3977,27 @@ three). `GET /api/changes?since&until&limit` serves it in pages of at most 500 e
 - Largest entry the API allows: 0.83 MB (measured), against Vercel's 4.5 MB response limit.
 - Local numbers through the real write path (one node, not Atlas): 5 simultaneous writers p95
   110 ms; 10 writers fail 2% (clean 500s, data consistent); 20 writers 18%.
-- **Not verified: Atlas.** The mandatory gate is open (see the PR). Nothing reads the log yet.
+- The backfill checks "already logged?" once outside the transaction (entries are never deleted,
+  so a positive answer is final) and again inside it. A document it gives up on after its bounded
+  retries is reported (`onFailure`), left unlogged, and completed by the next run.
+- The write's 10 s deadline now starts after the models are initialised (it used to start before,
+  so a slow cold start could use it up). `runLoggedWrite` takes `sleep` and `now` options for
+  tests only; `tests/loggedWrite.test.js` covers the retry rules with them. The two backfill/live
+  write race tests are event-driven (`tests/helpers/orderedRace.js`).
+- `npm run verify:changes` is a read-only check of the log for one or all owners: no gaps, the counter
+  equals the last revision, every document has an entry and its newest entry equals its current
+  state (a mismatch is re-read once, since a live write can land in between). `-- --preflight` also
+  checks the required indexes and that no event has two reversals. It disables automatic index
+  creation so it cannot change the database it checks. Run it after the backfill, on production too.
+- **Atlas gate passed on 2026-12-18** using a disposable database and a Vercel Preview. The
+  run used 100 writes per level and 15 stress documents. All checks passed. At 1/2/5/10
+  writers the failure rates were 0%/0%/60%/79%, with consistency maintained at every level.
+  Atlas ping p50 was 185 ms in Vercel iad1. Retry exhaustion returned 500 in 2.17 s with
+  state unchanged. Both ordered races passed. Stress produced no stale entries or gaps,
+  and the rerun cleared all three remaining unlogged documents.
+- The gate-only preflight and verification passed. Backfill skipped 23 already-logged
+  documents in 2.83 s and appended none on rerun. No production dataset was copied;
+  realistic-data backfill throughput remains unmeasured. Nothing reads the log yet.
 
 ## Phase 8 — Export + PWA polish + hardening — NOT STARTED
 

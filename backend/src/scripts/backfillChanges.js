@@ -6,6 +6,7 @@ import { StockEvent } from '../models/stockEventModel.js';
 import { ProductChangeEvent } from '../models/productChangeEventModel.js';
 import { Category, Location, Tag, Unit } from '../models/classificationModel.js';
 import { runLoggedWrite } from '../services/loggedWrite.js';
+import { connectFailureMessage } from './connectFailure.js';
 
 // #39 slice 3: give every document that predates the change log one entry.
 //
@@ -17,13 +18,21 @@ export const SYNCED_MODELS = [Category, Location, Tag, Unit, Product, StockEvent
 export const CONFIRM_FLAG = '--all-writers-log-changes';
 
 /** One document, one transaction. @returns {Promise<boolean>} true if an entry was appended. */
-export function backfillDocument(Model, ownerId, id, limits) {
+export async function backfillDocument(Model, ownerId, id, limits) {
   const kind = Model.collection.collectionName;
+  const isLogged = (session) => Change.exists({ ownerId, docs: { $elemMatch: { kind, docId: id } } }).session(session ?? null);
+
+  // Cheap pre-check, outside any transaction. Entries are never changed or deleted, so a document
+  // that is logged now stays logged: a positive answer is final. (A negative one proves nothing,
+  // which is why the same check is repeated inside the transaction below.) This keeps a rerun
+  // from taking the owner's counter once per already-logged document.
+  if (await isLogged()) return false;
+
   return runLoggedWrite(
     ownerId,
     async (session) => {
-      const logged = await Change.exists({ ownerId, docs: { $elemMatch: { kind, docId: id } } }).session(session);
-      if (logged || !(await Model.exists({ _id: id, ownerId }).session(session))) return { result: false };
+      // The check that matters: inside the transaction, after the counter is taken.
+      if ((await isLogged(session)) || !(await Model.exists({ _id: id, ownerId }).session(session))) return { result: false };
       // runLoggedWrite reads the document itself, inside this same transaction.
       return { result: true, changed: [[Model, id]] };
     },
@@ -31,8 +40,12 @@ export function backfillDocument(Model, ownerId, id, limits) {
   );
 }
 
-/** @param {{ only?: string }} [options] limit the run to one owner (used by the Atlas gate) */
-export async function backfillChanges(models = SYNCED_MODELS, { only } = {}) {
+/**
+ * @param {{ only?: string, onFailure?: (kind: string, id: string, err: Error) => void }} [options]
+ *   `only` limits the run to one owner; `onFailure` is told about each document that was given up on.
+ *   A document that fails is left unlogged and reported; running the backfill again completes it.
+ */
+export async function backfillChanges(models = SYNCED_MODELS, { only, onFailure } = {}) {
   await Promise.all([Change.init(), ChangeCounter.init()]); // the lookup index must exist
   const totals = { appended: 0, skipped: 0, failed: 0 };
   for (const Model of models) {
@@ -41,6 +54,7 @@ export async function backfillChanges(models = SYNCED_MODELS, { only } = {}) {
         totals[(await backfillDocument(Model, ownerId, _id)) ? 'appended' : 'skipped'] += 1;
       } catch (err) {
         totals.failed += 1;
+        onFailure?.(Model.collection.collectionName, _id, err);
         console.error(`[backfill] ${Model.collection.collectionName} ${_id}: ${err.message}`);
       }
     }
@@ -59,7 +73,12 @@ async function main() {
     console.error('MONGODB_URI is not set.');
     process.exit(2);
   }
-  await connectDb(process.env.MONGODB_URI);
+  try {
+    await connectDb(process.env.MONGODB_URI);
+  } catch (err) {
+    console.error(connectFailureMessage(err));
+    process.exit(2);
+  }
   const totals = await backfillChanges();
   console.log('[backfill]', totals);
   await disconnectDb();

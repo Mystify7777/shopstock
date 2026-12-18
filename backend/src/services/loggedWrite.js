@@ -23,8 +23,18 @@ function ensureModelsReady() {
   return ready;
 }
 
+/** Test seam: forget that the models were initialised, so a test can make initialisation slow. */
+export function resetModelsReadyForTests() {
+  ready = null;
+}
+
 const hasLabel = (err, label) => typeof err?.hasErrorLabel === 'function' && err.hasErrorLabel(label);
-const pause = (attempt) => new Promise((done) => setTimeout(done, Math.random() * 10 * 2 ** attempt));
+
+export const BACKOFF_BASE_MS = 10;
+/** The longest a retry may wait after the given attempt (1 = after the first). Full jitter below this. */
+export const backoffCeilingMs = (attempt) => BACKOFF_BASE_MS * 2 ** attempt;
+export const backoffMs = (attempt, random = Math.random) => random() * backoffCeilingMs(attempt);
+const realSleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 async function takeRevision(ownerId, session) {
   try {
@@ -48,19 +58,28 @@ async function takeRevision(ownerId, session) {
  *   changed. An empty or missing `changed` means "nothing happened": the transaction is
  *   aborted, so no revision is consumed and nothing `work` wrote survives. `work` may run
  *   more than once, so it must read whatever it depends on itself.
- * @param {{ maxAttempts?: number, maxMs?: number }} [limits]
+ * @param {{ maxAttempts?: number, maxMs?: number, sleep?: (ms: number) => Promise<void>, now?: () => number }} [options]
+ *   `maxMs` counts from the moment the writes start, after the models are ready. `sleep` and
+ *   `now` exist so tests can control time; callers leave them alone.
  * @returns {Promise<any>} `result`
  * @throws {AppError} INTERNAL_ERROR when the attempts or the time run out. If a COMMIT outcome
  *   was unknown at that point, the write may or may not have happened (never partly);
  *   resubmitting is safe because every caller is idempotent.
  */
-export async function runLoggedWrite(ownerId, work, { maxAttempts = MAX_ATTEMPTS, maxMs = MAX_MS } = {}) {
-  const deadline = Date.now() + maxMs;
+export async function runLoggedWrite(
+  ownerId,
+  work,
+  { maxAttempts = MAX_ATTEMPTS, maxMs = MAX_MS, sleep = realSleep, now = Date.now } = {}
+) {
+  // A cold start may spend seconds creating collections and indexes. That must not eat the
+  // time this write is allowed, so the clock starts only once the models are ready.
+  await ensureModelsReady();
+  const deadline = now() + maxMs;
   let attempts = 0;
   let lastError;
-  const mayRetry = () => attempts < maxAttempts && Date.now() < deadline;
+  const mayRetry = () => attempts < maxAttempts && now() < deadline;
+  const pause = (attempt) => sleep(backoffMs(attempt));
 
-  await ensureModelsReady();
   const session = await mongoose.startSession();
   try {
     while (mayRetry()) {
@@ -69,7 +88,7 @@ export async function runLoggedWrite(ownerId, work, { maxAttempts = MAX_ATTEMPTS
         session.startTransaction({
           readConcern: { level: 'snapshot' },
           writeConcern: { w: 'majority' },
-          maxCommitTimeMS: Math.max(1, deadline - Date.now())
+          maxCommitTimeMS: Math.max(1, deadline - now())
         });
         const rev = await takeRevision(ownerId, session);
         const { result, changed = [] } = await work(session);

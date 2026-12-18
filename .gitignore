@@ -31,3 +31,5 @@ coverage/
 # IndexedDB / local data dumps (if ever exported during dev)
 *.sqlite
 *.db
+
+.env.gate

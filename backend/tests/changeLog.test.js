@@ -15,6 +15,7 @@ import { StockEvent } from '../src/models/stockEventModel.js';
 import { Unit } from '../src/models/classificationModel.js';
 import { runLoggedWrite } from '../src/services/loggedWrite.js';
 import { createProductService } from '../src/services/productService.js';
+import { orderedRace } from './helpers/orderedRace.js';
 
 const CONFIG = { jwtAccessSecret: 'test-secret' };
 const A = 'owner-a';
@@ -519,6 +520,36 @@ describe('change log', () => {
       assert.equal(await counter(), 1);
     });
 
+    // The failure seen in the stress harness, made exact: another transaction holds the owner's
+    // counter for the whole run, so the backfill gives up on every document. That is reported,
+    // changes nothing, and is never mistaken for "already logged"; a later run completes it.
+    test('a document the backfill gives up on is reported, left alone, and completed by the next run', async (t) => {
+      t.mock.method(console, 'error', () => {});
+      await legacy();
+      const before = await log();
+      const holder = await mongoose.startSession();
+      holder.startTransaction();
+      await ChangeCounter.findOneAndUpdate({ _id: A }, { $inc: { rev: 1 } }, { session: holder });
+
+      const reported = [];
+      let totals;
+      try {
+        totals = await backfillChanges([Product], { only: A, onFailure: (kind, id) => reported.push([kind, id]) });
+      } finally {
+        await holder.abortTransaction();
+        await holder.endSession();
+      }
+      assert.deepEqual(totals, { appended: 0, skipped: 1, failed: 1 }); // p1 was already logged
+      assert.deepEqual(reported, [['products', 'old-p']]);
+      assert.deepEqual(await log(), before); // nothing half-written
+      assert.equal(await counter(), 1);
+
+      assert.deepEqual(await backfillChanges([Product], { only: A }), { appended: 1, skipped: 1, failed: 0 });
+      const latest = (await log()).at(-1).docs[0];
+      assert.equal(latest.docId, 'old-p');
+      assert.equal(latest.doc.name, 'Old');
+    });
+
     test('a skip consumes no revision, so head stays reachable', async () => {
       await legacy();
       await backfillChanges();
@@ -536,59 +567,57 @@ describe('change log', () => {
       assert.doesNotMatch(stages, /COLLSCAN/);
     });
 
-    test('a live write that races the backfill cannot leave the older value as the latest entry', async (t) => {
+    // Both interleavings are driven by events (tests/helpers/orderedRace.js), not by timing.
+    const legacyProduct = (id) => {
       const now = new Date();
-      await Product.collection.insertOne({ _id: 'race', ownerId: A, name: 'Old', quantity: 0, archived: false, fieldTimestamps: {}, createdAt: now, updatedAt: now });
+      return Product.collection.insertOne({ _id: id, ownerId: A, name: 'Old', quantity: 0, archived: false, fieldTimestamps: {}, createdAt: now, updatedAt: now });
+    };
+    const notesLogged = async (id) => (await log()).flatMap((e) => e.docs.map((d) => ({ rev: e.rev, ...d }))).filter((d) => d.docId === id);
 
-      // Pause the backfill right after it has read the document and before it commits. Start a
-      // live write then, and keep the backfill paused until that write has hit the counter the
-      // backfill holds at least twice. Then let the backfill commit.
-      let counterTakes = 0;
-      const realTake = ChangeCounter.findOneAndUpdate.bind(ChangeCounter);
-      t.mock.method(ChangeCounter, 'findOneAndUpdate', (...args) => { counterTakes += 1; return realTake(...args); });
-      const realCreate = Change.create.bind(Change);
-      let paused = false;
-      let live;
-      t.mock.method(Change, 'create', async (...args) => {
-        if (!paused) {
-          paused = true; // this is the backfill's append: its read is already done
-          live = createProductService(Product).upsert(A, 'race', { notes: 'Live' });
-          while (counterTakes < 3) await new Promise((r) => setTimeout(r, 5)); // 1 backfill + 2 live
-        }
-        return realCreate(...args);
+    test('a rerun after a partial run completes exactly the rest: one entry per document, no gaps', async () => {
+      const now = new Date();
+      await Product.collection.insertMany(Array.from({ length: 6 }, (_, i) => ({ _id: `bulk${i}`, ownerId: A, name: `B${i}`, quantity: 0, archived: false, fieldTimestamps: {}, createdAt: now, updatedAt: now })));
+      for (const i of [0, 1, 2]) assert.equal(await backfillDocument(Product, A, `bulk${i}`), true); // the run "stops" here
+      assert.deepEqual(await backfillChanges([Product], { only: A }), { appended: 3, skipped: 4, failed: 0 }); // 3 new + p1 + 3 done
+      assert.deepEqual(await backfillChanges([Product], { only: A }), { appended: 0, skipped: 7, failed: 0 });
+      const perDoc = {};
+      for (const entry of await log()) for (const d of entry.docs) perDoc[d.docId] = (perDoc[d.docId] ?? 0) + 1;
+      assert.deepEqual(Object.values(perDoc), Object.values(perDoc).map(() => 1));
+      const revs = (await log()).map((e) => e.rev);
+      assert.deepEqual(revs, revs.map((_, i) => i + 1));
+    });
+
+    test('two backfills reaching the same document at once append one entry between them', async (t) => {
+      await legacyProduct('twice');
+      const { firstResult, secondResult } = await orderedRace(t, {
+        first: () => backfillDocument(Product, A, 'twice'),
+        second: () => backfillDocument(Product, A, 'twice')
       });
+      assert.deepEqual([firstResult, secondResult], [true, false]);
+      assert.equal((await notesLogged('twice')).length, 1);
+    });
 
-      assert.equal(await backfillDocument(Product, A, 'race'), true);
-      assert.ok(counterTakes >= 3, 'the live write was blocked while the backfill held the counter');
-      await live;
-
-      const entries = (await log()).flatMap((e) => e.docs.map((d) => ({ rev: e.rev, ...d }))).filter((d) => d.docId === 'race');
-      assert.deepEqual(entries.map((e) => e.doc.notes ?? null), [null, 'Live']);
+    test('backfill holds the counter first; a live write loses one conflict, then commits after it: the live value is the latest entry', async (t) => {
+      await legacyProduct('race');
+      const { firstResult } = await orderedRace(t, {
+        first: () => backfillDocument(Product, A, 'race'),
+        second: () => createProductService(Product).upsert(A, 'race', { notes: 'Live' })
+      });
+      assert.equal(firstResult, true);
+      const entries = await notesLogged('race');
+      assert.deepEqual(entries.map((e) => e.doc.notes ?? null), [null, 'Live']); // older state, then the live write
       assert.ok(entries[1].rev > entries[0].rev);
       assert.equal((await Product.findById('race').lean()).notes, 'Live');
     });
 
-    test('the other order: a live write holding the counter makes the backfill re-read and skip', async (t) => {
-      const now = new Date();
-      await Product.collection.insertOne({ _id: 'race2', ownerId: A, name: 'Old', quantity: 0, archived: false, fieldTimestamps: {}, createdAt: now, updatedAt: now });
-      let counterTakes = 0;
-      const realTake = ChangeCounter.findOneAndUpdate.bind(ChangeCounter);
-      t.mock.method(ChangeCounter, 'findOneAndUpdate', (...args) => { counterTakes += 1; return realTake(...args); });
-      const realCreate = Change.create.bind(Change);
-      let paused = false;
-      let backfill;
-      t.mock.method(Change, 'create', async (...args) => {
-        if (!paused) {
-          paused = true; // the live write's append
-          backfill = backfillDocument(Product, A, 'race2');
-          while (counterTakes < 4) await new Promise((r) => setTimeout(r, 5)); // 1 live + 2 backfill attempts
-        }
-        return realCreate(...args);
+    test('a live write holds the counter first; the backfill loses one conflict, re-reads inside its new transaction, and skips', async (t) => {
+      await legacyProduct('race2');
+      const { secondResult } = await orderedRace(t, {
+        first: () => createProductService(Product).upsert(A, 'race2', { notes: 'Live' }),
+        second: () => backfillDocument(Product, A, 'race2')
       });
-      await createProductService(Product).upsert(A, 'race2', { notes: 'Live' });
-      assert.equal(await backfill, false); // it re-read, found the live entry, and skipped
-      const entries = (await log()).flatMap((e) => e.docs).filter((d) => d.docId === 'race2');
-      assert.deepEqual(entries.map((e) => e.doc.notes), ['Live']);
+      assert.equal(secondResult, false);
+      assert.deepEqual((await notesLogged('race2')).map((e) => e.doc.notes), ['Live']);
     });
   });
 });
