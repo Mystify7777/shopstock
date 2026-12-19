@@ -45,6 +45,8 @@
 //   - reconciling the losing device's local state (explicitly out of
 //     Phase 6E's scope -- see the locked contract's losing-device table)
 
+import { isDeepStrictEqual } from 'node:util';
+import { runLoggedWrite } from './loggedWrite.js';
 import { AppError } from '../middleware/AppError.js';
 
 const MONGO_DUPLICATE_KEY_ERROR_CODE = 11000;
@@ -477,6 +479,9 @@ function buildBaseAndPatchStage(ownerId, urlId, nonLwwPatch, now) {
 /**
  * @param {import('mongoose').Model} ProductModel
  */
+const sameExceptUpdatedAt = ({ updatedAt: _a, ...before }, { updatedAt: _b, ...after }) =>
+  isDeepStrictEqual(before, after);
+
 export function createProductService(ProductModel) {
   async function list(ownerId, options = {}) {
     const { includeArchived = false } = options;
@@ -508,40 +513,47 @@ export function createProductService(ProductModel) {
 
     assertIdentityAgreement(urlId, payload && typeof payload === 'object' ? payload.id : undefined);
 
-    const existingProduct = await ProductModel.findOne({ _id: urlId, ownerId }).lean();
+    // Validation reads the stored product, so it runs inside the transaction and repeats on
+    // a retry.
+    const write = async (session) => {
+      const existingProduct = await ProductModel.findOne({ _id: urlId, ownerId }, null, { session }).lean();
 
-    assertValidPayload(payload, existingProduct);
+      assertValidPayload(payload, existingProduct);
 
-    const now = new Date();
-    const { fieldMutations, ...restOfPayload } = payload;
-    const nonLwwPatch = buildNonLwwPatch(restOfPayload);
+      const now = new Date();
+      const { fieldMutations, ...restOfPayload } = payload;
+      const nonLwwPatch = buildNonLwwPatch(restOfPayload);
 
-    // The pre-read above is used ONLY for the effective name/photoRef
-    // identity check. It is never a source of state for the write:
-    // every existing value used by the pipeline is read from the current
-    // MongoDB document inside the atomic update itself.
-    try {
+      // The pre-read above is used ONLY for the effective name/photoRef
+      // identity check. It is never a source of state for the write:
+      // every existing value used by the pipeline is read from the current
+      // MongoDB document inside the atomic update itself.
+
       const doc = await ProductModel.findOneAndUpdate(
         { _id: urlId, ownerId },
         [
           buildBaseAndPatchStage(ownerId, urlId, nonLwwPatch, now),
           buildLwwPipelineStage(fieldMutations, restOfPayload),
-          // Server-owned bookkeeping. quantity is deliberately NOT
-          // touched here -- stage 1 already carries the CURRENT
-          // document's quantity forward (or 0 on insert), so a
-          // concurrent stock event can never be rolled back by this
-          // write. updatedAt is server receipt time, never the LWW clock.
           { $set: { _id: urlId, ownerId, updatedAt: now } },
           { $unset: INSERT_MARKER }
         ],
-        { upsert: true, new: true, runValidators: true }
+        { upsert: true, new: true, runValidators: true, session }
       ).lean();
-      return doc;
+
+      // Unchanged apart from updatedAt: abort, so nothing is written and no revision is used.
+      if (existingProduct && sameExceptUpdatedAt(existingProduct, doc)) {
+        return { result: existingProduct };
+      }
+      return { result: doc, changed: [[ProductModel, urlId]] };
+    };
+
+    try {
+      return await runLoggedWrite(ownerId, write);
     } catch (err) {
       if (err && err.code === MONGO_DUPLICATE_KEY_ERROR_CODE) {
         throw new AppError(
           'CONFLICT',
-          "This id is already in use by another owner's record."
+          'This id is already in use by another owner\'s record.'
         );
       }
       throw err;

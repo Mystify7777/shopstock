@@ -8,6 +8,8 @@
     "dev": "node --watch server.js",
     "start": "node server.js",
     "seed": "node src/scripts/seed.js",
+    "backfill:changes": "node src/scripts/backfillChanges.js",
+    "verify:changes": "node src/scripts/verifyChangeLog.js",
     "pretest": "node tests/helpers/ensureMongoBinary.js",
     "test": "node --test"
   },

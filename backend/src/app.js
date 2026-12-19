@@ -20,6 +20,7 @@ import { createTagRouter } from './routes/tagRoutes.js';
 import { createUnitRouter } from './routes/unitRoutes.js';
 import { createProductRouter } from './routes/productRoutes.js';
 import { createStockEventRouter } from './routes/stockEventRoutes.js';
+import { createChangeRouter } from './routes/changeRoutes.js';
 import { createProductChangeEventRouter } from './routes/productChangeEventRoutes.js';
 
 /**
@@ -118,6 +119,7 @@ export function createApp(options = {}) {
   // change itself. See productChangeEventModel.js's header for why this
   // was deliberately kept out of Phase 5D's scope.
   app.use('/api/product-change-events', createProductChangeEventRouter(routerAuthConfig));
+  app.use('/api/changes', createChangeRouter(routerAuthConfig));
 
   // All planned Phase 5 domain routers are now mounted. Remaining Phase
   // 5 work (5G) is hardening/integration verification, not new routes.

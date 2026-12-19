@@ -28,6 +28,7 @@
 // exactly one fact -- this referenced Product exists and belongs to the
 // authenticated owner -- and nothing more.
 
+import { runLoggedWrite } from './loggedWrite.js';
 import { AppError } from '../middleware/AppError.js';
 import {
   assertIdentityAgreement,
@@ -115,47 +116,34 @@ export function createProductChangeEventService(ProductChangeEventModel, Product
     const validated = assertValidProductChangeEventPayload(rawPayload);
 
     // Step 2 -- idempotency check, FIRST, before the Product lookup.
-    const existing = await ProductChangeEventModel.findOne({ _id: urlId, ownerId }).lean();
-    if (existing) {
-      return withAccepted(existing, await findProductForAcceptance(ownerId, existing.productId));
-    }
-
-    // Step 3 -- referenced Product must exist and belong to this owner.
-    // Validation only -- see module header. Not scoped inside a
-    // transaction with the insert below, since this is a read-then-write
-    // sequence against two different collections with no shared
-    // atomicity requirement (unlike Phase 5E's Product quantity
-    // mutation, nothing here needs to roll back together -- a Product
-    // existing at the moment of this check and being deleted a moment
-    // later, before the insert below, is not a correctness problem this
-    // endpoint needs to solve; Product archival/deletion semantics are
-    // handled elsewhere and don't retroactively invalidate historical
-    // events).
-    const product = await ProductModel.findOne({ _id: validated.productId, ownerId }).lean();
-    if (!product) {
-      throw new AppError('NOT_FOUND', 'Product not found.');
-    }
-
-    const eventDoc = {
-      _id: urlId,
-      ownerId,
-      productId: validated.productId,
-      field: validated.field,
-      oldValue: validated.oldValue,
-      newValue: validated.newValue,
-      timestamp: new Date(validated.timestamp)
-    };
-
     try {
-      await ProductChangeEventModel.create(eventDoc);
-      // Fresh read: the Product snapshot from step 3 may be stale by now
-      // (a Product LWW write can land between that read and this insert).
-      return withAccepted(eventDoc, await findProductForAcceptance(ownerId, validated.productId));
+      const stored = await runLoggedWrite(ownerId, async (session) => {
+        const existing = await ProductChangeEventModel.findOne({ _id: urlId, ownerId }, null, { session }).lean();
+        if (existing) return { result: existing }; // duplicate delivery: nothing to log
+
+        const product = await ProductModel.findOne({ _id: validated.productId, ownerId }, null, { session }).lean();
+        if (!product) {
+          throw new AppError('NOT_FOUND', 'Product not found.');
+        }
+
+        const eventDoc = {
+          _id: urlId,
+          ownerId,
+          productId: validated.productId,
+          field: validated.field,
+          oldValue: validated.oldValue,
+          newValue: validated.newValue,
+          timestamp: new Date(validated.timestamp)
+        };
+        await ProductChangeEventModel.create([eventDoc], { session });
+        return { result: eventDoc, changed: [[ProductChangeEventModel, urlId]] };
+      });
+      return withAccepted(stored, await findProductForAcceptance(ownerId, stored.productId));
     } catch (err) {
       if (err && err.code === MONGO_DUPLICATE_KEY_ERROR_CODE) {
         throw new AppError(
           'CONFLICT',
-          "This id is already in use by another owner's record."
+          'This id is already in use by another owner\'s record.'
         );
       }
       throw err;
