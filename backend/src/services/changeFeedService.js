@@ -13,19 +13,40 @@ function revisionParam(value, name) {
   return Number(value);
 }
 
+/**
+ * Order of the checks matters, and a client relies on it:
+ *   1. syntax and ranges of every parameter                      -> 400
+ *   2. since > until (a request that contradicts itself)         -> 400
+ *   3. since or until beyond the current revision                -> 409
+ * A 409 means this log is behind what the client believes it has read: the log was replaced or
+ * restored. It is the one signal a client may answer with a full re-pull; a 400 never is.
+ */
 export async function readChanges(ownerId, query = {}) {
   const since = revisionParam(query.since, 'since');
   const limit =
     query.limit === undefined ? MAX_ENTRIES : Math.min(revisionParam(query.limit, 'limit'), MAX_ENTRIES);
   if (limit < 1) throw new AppError('VALIDATION_ERROR', 'limit must be at least 1.');
+  const until = query.until === undefined ? undefined : revisionParam(query.until, 'until');
+  if (until !== undefined && since > until) {
+    throw new AppError('VALIDATION_ERROR', 'since must not be greater than until.');
+  }
 
   const counter = await ChangeCounter.findById(ownerId).lean();
   const current = counter?.rev ?? 0;
-  const head = query.until === undefined ? current : revisionParam(query.until, 'until');
-  // A cursor ahead of the log means the log was replaced; answering "nothing new" would hide it.
-  if (head > current || since > head) {
-    throw new AppError('VALIDATION_ERROR', 'since and until must satisfy since <= until <= the current revision.');
+  if (since > current || (until !== undefined && until > current)) {
+    throw new AppError(
+      'CONFLICT',
+      'The change log is behind the revision requested. Read it again from revision 0.'
+    );
   }
+  // A counter without an epoch is a log nobody has stamped yet (backfill:changes does that). Guessing
+  // "no epoch" for a log that has entries would let a client treat any later epoch as a continuation.
+  if (counter && !counter.epoch) {
+    console.error('[ShopStock backend] A change counter has no epoch. Run backfill:changes.');
+    throw new AppError('INTERNAL_ERROR', 'The change log is not ready. Please try again later.');
+  }
+  const epoch = counter?.epoch ?? null; // null only when no revision has ever been committed (head 0)
+  const head = until ?? current;
 
   const cursor = Change.find({ ownerId, rev: { $gt: since, $lte: head } })
     .sort({ rev: 1 })
@@ -48,5 +69,5 @@ export async function readChanges(ownerId, query = {}) {
   }
 
   const nextSince = more ? entries.at(-1).rev : head;
-  return { entries, nextSince, head, hasMore: more };
+  return { entries, nextSince, head, hasMore: more, epoch };
 }

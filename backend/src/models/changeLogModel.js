@@ -5,8 +5,11 @@ import mongoose from 'mongoose';
 // One committed write transaction = one `rev` = one entry holding the full post-write
 // documents. Entries are never updated or deleted.
 
+// `epoch` names this log's generation. It is set once, when the counter is created (or the first time a
+// counter that predates it is written), and changes only through scripts/rotateChangeEpoch.js. A client
+// that remembers an epoch and sees a different one knows the log was replaced.
 const counterSchema = new mongoose.Schema(
-  { _id: { type: String, required: true }, rev: { type: Number, required: true } },
+  { _id: { type: String, required: true }, rev: { type: Number, required: true }, epoch: { type: String } },
   { _id: false, versionKey: false }
 );
 

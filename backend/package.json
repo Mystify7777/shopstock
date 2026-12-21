@@ -10,6 +10,7 @@
     "seed": "node src/scripts/seed.js",
     "backfill:changes": "node src/scripts/backfillChanges.js",
     "verify:changes": "node src/scripts/verifyChangeLog.js",
+    "rotate:changes-epoch": "node src/scripts/rotateChangeEpoch.js",
     "pretest": "node tests/helpers/ensureMongoBinary.js",
     "test": "node --test"
   },
