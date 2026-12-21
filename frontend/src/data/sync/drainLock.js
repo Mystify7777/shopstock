@@ -20,11 +20,21 @@
 
 export const DRAIN_LOCK_NAME = 'shopstock-sync-drain';
 
+// Each owner has its own queue in its own database (#39 P2), so each owner has its own lock: two
+// accounts' drains never wait for each other, and one account's drain is still serialised across
+// tabs. Slice 4's pull takes this same lock.
+/** @param {string} [ownerId] @returns {string} */
+export function drainLockName(ownerId) {
+  return ownerId ? `${DRAIN_LOCK_NAME}:${ownerId}` : DRAIN_LOCK_NAME;
+}
+
 /**
  * @param {{ request: Function } | undefined} [locks] A LockManager; defaults to navigator.locks.
+ * @param {string} [ownerId] the owner whose queue this lock guards
  * @returns {((task: () => Promise<any>) => Promise<any>) | undefined}
  */
-export function createWebLocksRunExclusive(locks = globalThis.navigator?.locks) {
+export function createWebLocksRunExclusive(locks = globalThis.navigator?.locks, ownerId) {
   if (!locks || typeof locks.request !== 'function') return undefined;
-  return (task) => locks.request(DRAIN_LOCK_NAME, () => task());
+  const name = drainLockName(ownerId);
+  return (task) => locks.request(name, () => task());
 }

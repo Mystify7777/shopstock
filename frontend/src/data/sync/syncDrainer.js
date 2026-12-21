@@ -81,6 +81,14 @@ export function createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor, isSig
     let reason = null;
 
     for (;;) {
+      // Re-checked before EVERY claim, not only when the drain starts: the session can change
+      // while a drain runs (another tab signs in as a different account, or this one signs out),
+      // and a queue must never be sent under a session it does not belong to.
+      if (isSignedIn && !isSignedIn()) {
+        stopped = true;
+        reason = 'signedOut';
+        break;
+      }
       const entry = await syncQueueLifecycle.claimNextPending();
       if (!entry) {
         // Queue exhausted -- normal termination, not a stop condition.

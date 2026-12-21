@@ -89,7 +89,8 @@ describe('authManager', () => {
     it('persists the refresh token via sessionStore', async () => {
       authClient.login.mockResolvedValue({ accessToken: 'access-1', refreshToken: 'refresh-1' });
       await manager.login('shopowner', 'hunter2');
-      expect(sessionStore.setRefreshToken).toHaveBeenCalledWith('refresh-1');
+      // #39 P2: the owner id read from the access token rides along ('access-1' is not a JWT, so none).
+      expect(sessionStore.setRefreshToken).toHaveBeenCalledWith('refresh-1', null);
     });
 
     it('calls authClient.login with the exact credentials passed in', async () => {
@@ -199,7 +200,7 @@ describe('authManager', () => {
       // 'subscribe' added in Phase 7B (additive status-change notification;
       // it carries no domain or HTTP capability).
       expect(Object.keys(manager)).toEqual([
-        'getStatus', 'getAccessToken', 'login', 'restoreSession', 'refresh', 'logout',
+        'getStatus', 'getAccessToken', 'getOwnerId', 'login', 'restoreSession', 'refresh', 'logout',
         'subscribe',
       ]);
     });

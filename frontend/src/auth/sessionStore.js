@@ -18,13 +18,16 @@
 //   - deciding WHEN to persist/clear — callers (authManager.js) decide;
 //     this module only performs the requested read/write/clear
 
+import { isValidOwnerId } from './ownerIdentity.js';
+
 const SESSION_KEY = 'current';
 
 /**
  * @param {import('dexie').Dexie} db A database instance from createDatabase().
  * @returns {{
  *   getRefreshToken: () => Promise<string|null>,
- *   setRefreshToken: (refreshToken: string) => Promise<void>,
+ *   getOwnerId: () => Promise<string|null>,
+ *   setRefreshToken: (refreshToken: string, ownerId?: string|null) => Promise<void>,
  *   clearRefreshToken: () => Promise<void>,
  * }}
  */
@@ -46,6 +49,20 @@ export function createSessionStore(db) {
   }
 
   /**
+   * The account the persisted session belongs to (#39 P2), or null if the session record has none
+   * (no session, or one written before owner ids were stored). It lives in the same row as the
+   * refresh token, so it cannot outlive the credential: clearing or replacing one is clearing or
+   * replacing the other.
+   *
+   * @returns {Promise<string|null>}
+   */
+  async function getOwnerId() {
+    const record = await db.session.get(SESSION_KEY);
+    const ownerId = record?.value?.ownerId;
+    return isValidOwnerId(ownerId) ? ownerId : null;
+  }
+
+  /**
    * Persist a refresh token, replacing any previously stored value.
    *
    * A successful call fully overwrites the prior session record — this is
@@ -54,14 +71,22 @@ export function createSessionStore(db) {
    * contract: `{ refreshToken }`, nothing else).
    *
    * @param {string} refreshToken
+   * @param {string|null} [ownerId] the account this token belongs to. Optional: a token whose
+   *   owner cannot be read is stored without one, and a previously stored owner is never kept.
    */
-  async function setRefreshToken(refreshToken) {
+  async function setRefreshToken(refreshToken, ownerId = null) {
     if (typeof refreshToken !== 'string' || refreshToken.length === 0) {
       throw new TypeError(
         'setRefreshToken() requires a non-empty string refreshToken.'
       );
     }
-    await db.session.put({ key: SESSION_KEY, value: { refreshToken } });
+    if (ownerId !== null && !isValidOwnerId(ownerId)) {
+      throw new TypeError('setRefreshToken() ownerId must be a valid owner id or null.');
+    }
+    await db.session.put({
+      key: SESSION_KEY,
+      value: ownerId === null ? { refreshToken } : { refreshToken, ownerId }
+    });
   }
 
   /**
@@ -74,5 +99,5 @@ export function createSessionStore(db) {
     await db.session.delete(SESSION_KEY);
   }
 
-  return { getRefreshToken, setRefreshToken, clearRefreshToken };
+  return { getRefreshToken, getOwnerId, setRefreshToken, clearRefreshToken };
 }

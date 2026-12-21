@@ -4039,6 +4039,36 @@ changed and nothing reads the log yet.
   through the epoch and through 409, `stampMissingEpochs`, the verifier's epoch check, and the
   rotation script (library and command line). Each new guard was mutated once to confirm its test
   fails. Frontend untouched.
+### #39 P2a — per-owner database, workspace, owner-guarded sync (client)
+
+Prerequisite for slice 4 (client merge), from the slice 4 plan review. Client only.
+Design: `docs/ARCHITECTURE.md`, "Account isolation".
+
+- **`shopstock-owner-<ownerId>`** per account (`data/db/ownerSchema.js`, its own `version(1)`:
+  the domain tables, `syncQueue` and `settings`, no `session`). The device database keeps the
+  session and the untouched pre-P2 tables.
+- **Owner identity** (`auth/ownerIdentity.js`): the token's `sub`, validated (`^[A-Za-z0-9_-]{1,64}$`)
+  before it can name a database. Stored in the `session` row with the refresh token, so it cannot
+  outlive it. `authManager.getOwnerId()` added.
+- **Workspace** (`workspace/createWorkspace.js`) replaces the one-time wiring in `main.jsx`;
+  **`workspaceManager`** keeps exactly one open and swaps on account change; **`WorkspaceGate`**
+  opens it inside `AuthGate` and remounts the screens per owner.
+- **Owner guard in the drainer**, re-checked before every claim; **per-owner drain lock**.
+- **Offline start** opens the stored owner's data without signing anyone in. A session stored by an
+  older version has no owner: the gate says to connect once, and the data stays safe on the device.
+- **Existing tests changed (2 assertions, `authManager.test.js`):** `setRefreshToken` is now called
+  with `('refresh-1', null)` (the owner read from the token rides along), and the method list gains
+  `getOwnerId`. `vite.config.js` adds `src/workspace/**` to the jsdom tests. No other existing test
+  changed. `syncTriggers.triggerStartupSync` is no longer used by the app (kept, with its tests).
+- **Tests.** Frontend 3097 to 3177 (134 files). New: identity parsing, session-row owner lifecycle,
+  authManager owner handling with the real session store, schema parity with the device database and
+  isolation, per-owner lock, the per-claim guard, the manager's state machine (including burst changes
+  and a failing close), the workspace on real databases (owner and non-owner sessions, offline,
+  sign-in drain, close mid-request), `WorkspaceGate`, and A to sign out to B to sign out to A with
+  pending and failed entries and an offline start. Each new guard was mutated once to confirm its
+  test fails.
+- **Not in P2a:** adoption of pre-P2 data (P2b) and the `X-Shop-Owner` server check (P2c). Do not
+  release P2a without P2b: the pre-P2 data would be hidden.
 
 ## Phase 8 — Export + PWA polish + hardening — NOT STARTED
 

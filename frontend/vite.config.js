@@ -69,6 +69,7 @@ export default defineConfig({
       ['src/components/**', 'jsdom'],
       ['src/pages/**', 'jsdom'],
       ['src/hooks/**', 'jsdom'],
+      ['src/workspace/**', 'jsdom'],
       ['src/data/sync/syncTriggers.test.js', 'jsdom']
     ],
     include: ['{src,tests}/**/*.test.{js,jsx}'],

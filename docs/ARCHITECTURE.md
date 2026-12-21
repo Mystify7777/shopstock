@@ -1034,10 +1034,69 @@ of a possible provider, not a hard dependency.
 - Logout and session loss clear **credentials only**. Local Dexie data is
   never cleared or hidden by any auth transition (decision recorded for
   7B: logout does not lock local data).
-- Known, accepted edge: `main.jsx` starts a restore before React mounts.
-  If that attempt is rejected *and* completes before the gate mounts, the
-  gate's own attempt finds no token and shows plain login without the
-  "session expired" explanation. Safe; only the message is lost.
+- (Changed in #39 P2a: `main.jsx` no longer starts a restore of its own.
+  The session is restored once, by the gate's hook, so the "known, accepted
+  edge" this bullet used to record, a restore rejected before the gate
+  mounts losing the "session expired" message, no longer exists.)
+
+### Account isolation — one database per owner (#39 P2a)
+
+A device can be signed in to different accounts over its life. Before P2 every
+account shared one IndexedDB database, so a queue written by one account could
+be sent under the next account's session, and a pull (#39 slice 4) would have
+written one account's server data into another's tables. Now:
+
+- **Two layers.** The *device* layer is built once in `main.jsx`: the device
+  database (`shopstock`: the `session` row, and the domain tables from before
+  this change, never written again and never deleted by the app), the session
+  store, authClient, authManager and apiClient. The *account* layer is a
+  **workspace** (`workspace/createWorkspace.js`), built for ONE owner and thrown
+  away when the signed-in account changes: that owner's database
+  (`shopstock-owner-<ownerId>`, `data/db/ownerSchema.js`), repositories,
+  services, sync queue, drainer, triggers and starting-lists seeder.
+  Nothing is copied between owners; switching account is opening a different
+  database.
+- **Who the owner is.** The access token's `sub` (`auth/ownerIdentity.js`),
+  read only to choose storage and to compare; the server authorizes every
+  request. `authManager.getOwnerId()` reads it from the in-memory token. The
+  owner is also stored **in the `session` row beside the refresh token**
+  (`{ refreshToken, ownerId }`), so it cannot outlive the credential: the two are
+  set, replaced and cleared together. This extends the shape locked in
+  Phase 6B2 (`{ refreshToken }`); a token that carries no owner is stored
+  without one, and a previously stored owner is never kept.
+- **Which workspace is open.** `workspace/workspaceManager.js` decides, one
+  change at a time: signed in, the token's owner; signed out but a session is
+  stored (offline start, or a session that ended), the stored owner; no session,
+  none. A stored session without an owner (written by an older version) or a
+  token without one is `ownerUnknown`: nothing is opened, no other owner's data
+  is used as a guess, and the gate says to connect once. Opening a workspace
+  never makes the session look signed in.
+- **`WorkspaceGate`** (inside `AuthGate`) opens it and layers its services over
+  the device services. The screens below are keyed by owner, so a change of
+  account REMOUNTS them: no screen state or service outlives its account. While
+  the next owner is opening, the previous owner's screens are not shown.
+- **Sending is owner-guarded.** The drainer's `isSignedIn` is, for a workspace,
+  "authenticated, the token's owner is this workspace's owner, and the workspace
+  is not closed". It is checked at the start of every drain, inside the lock,
+  and **before every entry is claimed** (`syncDrainer.js`), so a session that
+  changes mid-drain stops the drain at the next entry instead of sending the
+  rest under another account. A limited (not signed in) session never drains.
+  `close()` flips the same guard first, waits (up to 5 s) for an entry already
+  in flight, then closes the database.
+- **The drain lock is per owner** (`shopstock-sync-drain:<ownerId>`): each owner
+  has their own queue, so one account's drain neither waits for another's nor
+  runs twice across tabs. Slice 4's pull will take the same lock.
+- **Known residual.** The guard and the request are two steps. If another tab
+  replaces the stored session between them, one request can leave under the new
+  account's token. A server-side check that the request's token owner equals an
+  `X-Shop-Owner` header (P2c) closes it; it is not part of P2a.
+- **Not yet (P2b).** Adopting the pre-P2 data into an owner's database, with the
+  explicit prompt, restartable migration and verification, is a separate patch.
+  Until it ships the pre-P2 data stays untouched in the device database and is
+  not shown. **P2a must not be released without P2b.**
+- `syncTriggers.triggerStartupSync` is no longer called by the application (the
+  workspace drains when its owner becomes signed in); it is kept, with its tests,
+  for the moment and can be removed separately.
 
 ### Dashboard and classification management (Phase 7C)
 
