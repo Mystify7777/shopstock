@@ -31,7 +31,7 @@ describe('syncDrainer owner guard', () => {
     const exec = executor();
     const answers = [true, true, true, false]; // drain start, inside the turn, before claim 1 (ok), before claim 2 (refused)
     const isSignedIn = vi.fn(() => answers.shift() ?? false);
-    const drainer = createSyncDrainer({ syncQueueLifecycle: lifecycle, syncEntryExecutor: exec, isSignedIn });
+    const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle: lifecycle, syncEntryExecutor: exec, isSignedIn });
     const result = await drainer.drain();
     expect(result).toEqual({ processed: 1, failed: 0, stopped: true, reason: 'signedOut' });
     expect(exec.executeSyncEntry).toHaveBeenCalledTimes(1);
@@ -57,7 +57,7 @@ describe('syncDrainer owner guard', () => {
   it('with the guard always true, drains everything as before', async () => {
     await add(1); await add(2);
     const exec = executor();
-    const drainer = createSyncDrainer({ syncQueueLifecycle: lifecycle, syncEntryExecutor: exec, isSignedIn: () => true });
+    const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle: lifecycle, syncEntryExecutor: exec, isSignedIn: () => true });
     expect(await drainer.drain()).toEqual({ processed: 2, failed: 0, stopped: false, reason: null });
     expect(await db.syncQueue.count()).toBe(0);
   });

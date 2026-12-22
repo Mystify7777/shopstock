@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { createWorkspace } from './createWorkspace.js';
 import { ownerDatabaseName, createOwnerDatabase } from '../data/db/ownerSchema.js';
 import { createFakeSession, createFakeApiClient } from '../../tests/helpers/fakeSession.js';
+import { createFakeLocks } from '../../tests/helpers/fakeLocks.js';
 import Dexie from 'dexie';
 
 const made = [];
@@ -13,10 +14,10 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-function setup(ownerId = 'owner-a', apiOptions) {
+function setup(ownerId = 'owner-a', apiOptions, locks = createFakeLocks()) {
   const session = createFakeSession();
   const apiClient = createFakeApiClient(session, apiOptions);
-  const workspace = createWorkspace({ ownerId, authManager: session.authManager, apiClient, locks: null });
+  const workspace = createWorkspace({ ownerId, authManager: session.authManager, apiClient, locks });
   made.push(workspace);
   owners.add(ownerId);
   return { session, apiClient, workspace };
@@ -110,7 +111,7 @@ describe('createWorkspace', () => {
       const session = createFakeSession();
       session.signIn('owner-a');
       const apiClient = createFakeApiClient(session);
-      const workspace = createWorkspace({ ownerId: 'owner-a', authManager: session.authManager, apiClient, locks: null });
+      const workspace = createWorkspace({ ownerId: 'owner-a', authManager: session.authManager, apiClient, locks: createFakeLocks() });
       made.push(workspace); owners.add('owner-a');
       await workspace.start();
       await addEntry(workspace.db, 1);
@@ -118,34 +119,143 @@ describe('createWorkspace', () => {
     });
   });
 
-  describe('cross-tab locking', () => {
-    const fakeLocks = () => ({ requested: [], request(name, cb) { this.requested.push(name); return cb(); } });
-
-    it('is on, and uses this owner\'s lock, when the browser has Web Locks', async () => {
-      const session = createFakeSession();
+  describe('Web Locks', () => {
+    it('reports whether they are available right now, and uses this owner\'s lock name', async () => {
+      const locks = createFakeLocks();
+      const { workspace, session } = setup('owner-a', undefined, locks);
       session.signIn('owner-a');
-      const locks = fakeLocks();
-      const workspace = createWorkspace({ ownerId: 'owner-a', authManager: session.authManager, apiClient: createFakeApiClient(session), locks });
-      made.push(workspace); owners.add('owner-a');
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       expect(workspace.crossTabLocking).toBe(true);
       await workspace.start();
+      await addEntry(workspace.db, 1);
       await workspace.services.syncDrainer.drain();
-      expect(locks.requested.length).toBeGreaterThan(0);
-      expect(new Set(locks.requested)).toEqual(new Set(['shopstock-sync-drain:owner-a']));
-      expect(warn).not.toHaveBeenCalled();
+      expect(new Set(locks.granted)).toEqual(new Set(['shopstock-sync-drain:owner-a']));
     });
 
-    it('is off, said out loud once, and outbound sync still works in this tab, as it did before P2', async () => {
-      const { workspace, session, apiClient } = setup('owner-a'); // locks: null
+    it('without them: nothing is claimed, recovered or sent, the result says why, and the warning is actionable and said once', async () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { workspace, session, apiClient } = setup('owner-a', undefined, null);
+      session.signIn('owner-a');
       expect(workspace.crossTabLocking).toBe(false);
       await workspace.start();
-      expect(warn).toHaveBeenCalledTimes(1);
-      expect(warn.mock.calls[0][0]).toMatch(/no Web Locks/);
+      await workspace.db.syncQueue.clear();
       await addEntry(workspace.db, 1);
+      await workspace.db.syncQueue.add({ // an entry a closed tab left half-sent: a drain would reset it to pending
+        entityType: 'category', operation: 'upsert', entityId: 'cat-stuck', clientId: 'c',
+        payload: { id: 'cat-stuck', name: 'S' }, attempts: 1, status: 'processing', createdAt: 'x', lastError: null,
+      });
+      const before = await workspace.db.syncQueue.orderBy('localId').toArray();
+      for (let i = 0; i < 3; i++) {
+        expect(await workspace.services.syncDrainer.drain()).toEqual({ processed: 0, failed: 0, stopped: true, reason: 'lockUnavailable' });
+      }
+      expect(apiClient.requests).toEqual([]);
+      expect(await workspace.db.syncQueue.orderBy('localId').toArray()).toEqual(before); // byte for byte, 'processing' included
+      const messages = warn.mock.calls.map((c) => c[0]).filter((m) => /Web Locks/.test(m));
+      expect(messages).toHaveLength(1);
+      expect(messages[0]).toMatch(/saved on this device/);
+      expect(messages[0]).toMatch(/Chrome, Edge, Firefox or Safari/);
+    });
+
+    it('without them, signing in and saving changes do not send anything either: every trigger is closed', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { workspace, session, apiClient } = setup('owner-a', undefined, null);
+      await workspace.start();
+      session.signIn('owner-a'); // the sign-in trigger
+      await workspace.services.productService.createProduct({ name: 'Saved offline-ish' }); // the mutation trigger
+      await new Promise((r) => setTimeout(r, 60));
+      expect(apiClient.requests).toEqual([]);
+      expect(await workspace.db.syncQueue.count()).toBeGreaterThan(0);
+      expect((await workspace.services.productService.listProducts()).map((p) => p.name)).toEqual(['Saved offline-ish']); // the app still works
+    });
+
+    it('when the lock request is rejected: nothing is processed, it says so every time, and the next sync tries again', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const locks = createFakeLocks();
+      const { workspace, session, apiClient } = setup('owner-a', undefined, locks);
       session.signIn('owner-a');
-      await vi.waitFor(() => expect(apiClient.requests.length).toBeGreaterThan(0));
+      locks.failWith = new DOMException('Locks are not allowed here', 'SecurityError'); // from the start, so no trigger can slip a drain through
+      await workspace.start();
+      await workspace.db.syncQueue.clear();
+      await addEntry(workspace.db, 1);
+      await workspace.db.syncQueue.add({
+        entityType: 'category', operation: 'upsert', entityId: 'cat-stuck', clientId: 'c',
+        payload: { id: 'cat-stuck', name: 'S' }, attempts: 1, status: 'processing', createdAt: 'x', lastError: null,
+      });
+      await new Promise((r) => setTimeout(r, 60)); // let the triggers' own attempts finish
+      const before = await workspace.db.syncQueue.orderBy('localId').toArray();
+      apiClient.requests.length = 0;
+      warn.mockClear();
+      for (let i = 0; i < 2; i++) {
+        expect(await workspace.services.syncDrainer.drain()).toEqual({ processed: 0, failed: 0, stopped: true, reason: 'lockFailed' });
+      }
+      expect(apiClient.requests).toEqual([]);
+      expect(await workspace.db.syncQueue.orderBy('localId').toArray()).toEqual(before);
+      expect(warn.mock.calls.filter((c) => /could not be taken/.test(c[0]))).toHaveLength(2);
+      locks.failWith = null;
+      expect((await workspace.services.syncDrainer.drain()).stopped).toBe(false);
+      expect(apiClient.requests.length).toBeGreaterThan(0);
+    });
+
+    it('recovers by itself when Web Locks become available, without recreating the workspace', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      let current = null;
+      const session = createFakeSession();
+      session.signIn('owner-a');
+      const apiClient = createFakeApiClient(session);
+      const workspace = createWorkspace({ ownerId: 'owner-a', authManager: session.authManager, apiClient, locks: () => current });
+      made.push(workspace); owners.add('owner-a');
+      await workspace.start();
+      await workspace.db.syncQueue.clear();
+      await addEntry(workspace.db, 1);
+      expect(workspace.crossTabLocking).toBe(false);
+      expect(await workspace.services.syncDrainer.drain()).toMatchObject({ stopped: true, reason: 'lockUnavailable' });
+      expect(apiClient.requests).toEqual([]);
+
+      current = createFakeLocks(); // locks appear
+      expect(workspace.crossTabLocking).toBe(true);
+      expect(await workspace.services.syncDrainer.drain()).toMatchObject({ stopped: false, processed: 1 });
+      expect(apiClient.requests).toHaveLength(1);
+      expect(await workspace.db.syncQueue.count()).toBe(0);
+    });
+
+    it('two tabs of the same account never run competing drains, and every entry is sent once', async () => {
+      const locks = createFakeLocks(); // one lock manager: the browser's, shared by both tabs
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const sentOnce = [];
+      const session = createFakeSession();
+      session.signIn('owner-a');
+      const apiClient = createFakeApiClient(session, {
+        hold: async (record) => {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          sentOnce.push(record.path);
+          await new Promise((r) => setTimeout(r, 15));
+          inFlight -= 1;
+        },
+      });
+      const tab = () => {
+        const w = createWorkspace({ ownerId: 'owner-a', authManager: session.authManager, apiClient, locks });
+        made.push(w);
+        return w;
+      };
+      owners.add('owner-a');
+      const tabA = tab();
+      const tabB = tab(); // a second connection to the same database, as a second tab has
+      await tabA.start();
+      await tabB.start();
+      await tabA.db.syncQueue.clear();
+      session.signOut(); // add the entries while signed out, so no trigger drains them yet
+      for (const n of [1, 2, 3, 4]) await addEntry(tabA.db, n);
+      apiClient.requests.length = 0;
+      sentOnce.length = 0;
+      session.signIn('owner-a'); // both tabs' sign-in triggers fire at once
+      await Promise.all([tabA.services.syncDrainer.drain(), tabB.services.syncDrainer.drain(), tabA.services.syncDrainer.drain()]);
+      await vi.waitFor(async () => expect(await tabA.db.syncQueue.count()).toBe(0));
+      expect(maxInFlight).toBe(1); // never two requests at once, across the two tabs
+      expect(locks.maxHeld).toBe(1);
+      expect(new Set(sentOnce).size).toBe(sentOnce.length); // no entry sent twice
+      expect(sentOnce).toHaveLength(4);
+      expect(await tabA.db.syncQueue.count()).toBe(0);
     });
   });
 
@@ -175,7 +285,7 @@ describe('createWorkspace', () => {
       const session = createFakeSession();
       session.signIn('owner-a');
       const apiClient = createFakeApiClient(session, { hold: () => gate });
-      const workspace = createWorkspace({ ownerId: 'owner-a', authManager: session.authManager, apiClient, locks: null });
+      const workspace = createWorkspace({ ownerId: 'owner-a', authManager: session.authManager, apiClient, locks: createFakeLocks() });
       made.push(workspace); owners.add('owner-a');
       await workspace.start();
       await workspace.db.syncQueue.clear();
@@ -197,7 +307,7 @@ describe('close that fails', () => {
     const apiClient = createFakeApiClient(session);
     let failures = 1;
     const workspace = createWorkspace({
-      ownerId: 'owner-a', authManager: session.authManager, apiClient, locks: null,
+      ownerId: 'owner-a', authManager: session.authManager, apiClient, locks: createFakeLocks(),
       createDb: (ownerId) => {
         const db = createOwnerDatabase(ownerId);
         const realClose = db.close.bind(db);

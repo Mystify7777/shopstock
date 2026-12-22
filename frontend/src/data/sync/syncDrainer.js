@@ -27,6 +27,7 @@
 //     any UI concern -- explicitly out of scope for Phase 6C
 
 import { SYNC_ACTION, classifySyncOutcome } from './syncFailureClassifier.js';
+import { LOCK_STOP_REASON, runWithLock } from './drainLock.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -38,17 +39,30 @@ import { SYNC_ACTION, classifySyncOutcome } from './syncFailureClassifier.js';
  *   syncEntryExecutor: ReturnType<import('./syncEntryExecutor.js').createSyncEntryExecutor>,
  *   isSignedIn?: () => boolean,
  *   runExclusive?: (task: () => Promise<DrainResult>) => Promise<DrainResult>,
+ *   allowUnlocked?: boolean,
  * }} deps
  *   isSignedIn: when supplied and it returns false, drain() does not touch the
  *   queue or the network (see drain()). Omitted means "always drain".
- *   runExclusive: when supplied, every drain runs inside it, so drains in different
- *   tabs take turns (see drainLock.js). Omitted means "no cross-tab coordination".
+ *   runExclusive: every drain runs inside it, so drains in different tabs take
+ *   turns (see drainLock.js). REQUIRED: a drain only ever runs once the lock is
+ *   held. Without a runner, or when the runner reports no Web Locks or cannot take
+ *   the lock, drain() resolves with `stopped: true` and reason 'lockUnavailable' /
+ *   'lockFailed' having claimed, recovered and sent nothing. There is no
+ *   same-tab-only fallback.
+ *   allowUnlocked: tests only. States, at the construction site, that this drainer
+ *   is deliberately not coordinated; production code never sets it.
  * @returns {{ drain: () => Promise<DrainResult> }}
  */
-export function createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor, isSignedIn, runExclusive }) {
+export function createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor, isSignedIn, runExclusive, allowUnlocked = false }) {
   if (!syncQueueLifecycle || !syncEntryExecutor) {
     throw new TypeError('createSyncDrainer requires { syncQueueLifecycle, syncEntryExecutor }.');
   }
+  if (runExclusive !== undefined && typeof runExclusive !== 'function') {
+    throw new TypeError('createSyncDrainer runExclusive must be a function.');
+  }
+  // Said once per drainer: a browser without Web Locks stays that way, and this must not repeat on
+  // every trigger. A failed lock request is said every time (it can differ, and it is rarer).
+  let warnedUnavailable = false;
 
   // Single-flight guard: while a drain is actually running, every
   // concurrent drain() caller receives THIS SAME promise rather than
@@ -133,6 +147,34 @@ export function createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor, isSig
    */
   const signedOutResult = () => ({ processed: 0, failed: 0, stopped: true, reason: 'signedOut' });
 
+  const lockStopResult = (reason) => ({ processed: 0, failed: 0, stopped: true, reason });
+
+  /**
+   * Run one drain turn only while the lock is held. If it cannot be held, nothing is touched: not
+   * the queue, not the stale-entry recovery (which runs inside the turn), not the network.
+   */
+  async function runLocked(turn) {
+    if (!runExclusive && allowUnlocked) return turn();
+    const outcome = await runWithLock(runExclusive, turn);
+    if (outcome.acquired) return outcome.result;
+    if (outcome.reason === LOCK_STOP_REASON.UNAVAILABLE) {
+      if (!warnedUnavailable) {
+        warnedUnavailable = true;
+        console.warn(
+          'Sync is paused: this browser does not support Web Locks, which ShopStock needs to send changes safely. ' +
+            'Your changes are saved on this device and will be sent once you open ShopStock in a browser that supports Web Locks ' +
+            '(current Chrome, Edge, Firefox or Safari).'
+        );
+      }
+    } else {
+      console.warn(
+        'Sync is paused: the sync lock could not be taken, so nothing was sent. Your changes are safe and it will try again at the next sync.',
+        outcome.error
+      );
+    }
+    return lockStopResult(outcome.reason);
+  }
+
   function drain() {
     // Signed out: there is nothing a request could achieve, and sending one is
     // harmful. With no session apiClient's 401 recovery has no refresh token to
@@ -149,7 +191,7 @@ export function createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor, isSig
       // With runExclusive this may wait for another tab's drain. Sign-in state can
       // change while waiting, so it is checked again once it is this drain's turn.
       const turn = async () => (isSignedIn && !isSignedIn() ? signedOutResult() : runDrain());
-      inFlightDrain = (runExclusive ? runExclusive(turn) : turn()).finally(() => {
+      inFlightDrain = runLocked(turn).finally(() => {
         inFlightDrain = null;
       });
     }
@@ -164,6 +206,6 @@ export function createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor, isSig
  *   processed: number,
  *   failed: number,
  *   stopped: boolean,
- *   reason: string | null,
+ *   reason: string | null, // 'signedOut', 'lockUnavailable', 'lockFailed', or a classifier STOP reason
  * }} DrainResult
  */

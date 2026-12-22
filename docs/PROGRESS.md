@@ -1,4 +1,4 @@
-# ShopStock — Build Progress
+git ap# ShopStock — Build Progress
 
 Tracking implementation against the phase plan. Update this file whenever a
 file is completed, so any session can pick up exactly where the last left
@@ -4073,13 +4073,50 @@ Design: `docs/ARCHITECTURE.md`, "Account isolation".
   opening, and is retried; `close()` is repeatable; the old owner's screens are withdrawn as closing
   starts. Smaller items: `sessionStore.js` and `useAuthSession.js` comments corrected; the
   `ownerIdentity.test.js` fixture that looked like a secret (a 24-hex id) replaced by a plain id.
-  (2) **Missing Web Locks: not changed, deliberately.** Outbound sync without Web Locks runs unlocked,
-  serialised within the tab, as before P2, which the approved contract (#39 G) keeps; making it fail
-  closed would stop syncing entirely on such browsers. The comment now says this precisely, the
-  workspace exposes `crossTabLocking` and warns once, and the INBOUND pull (slice 4) is the part that
-  fails closed. Open question for the owner if outbound should change too.
+  (2) **Missing Web Locks:** first answered by keeping the pre-P2 unlocked fallback; **reversed by the
+  owner's decision, see the next entry.**
 - **Not in P2a:** adoption of pre-P2 data (P2b) and the `X-Shop-Owner` server check (P2c). Do not
   release P2a without P2b: the pre-P2 data would be hidden.
+
+### #39 P2a, PR #72 — sync fails closed without Web Locks (outbound and inbound)
+
+Decision: both outbound and inbound sync fail closed when the Web Locks API is unavailable. Data
+integrity over degraded cross-tab sync; the shop uses one device at a time, occasionally up to three.
+
+- **Outbound.** The drainer needs a lock runner and runs a drain only while holding the lock
+  (`syncDrainer.js`, `runLocked`). No runner, no Web Locks (`WebLocksUnavailableError`), or a rejected
+  request returns `{ processed: 0, failed: 0, stopped: true, reason: 'lockUnavailable' | 'lockFailed' }`
+  without claiming, recovering or sending anything (the stale-entry recovery runs inside the locked
+  turn, so it is skipped too). `lockUnavailable` is warned once per drainer, actionably; `lockFailed`
+  every time, with the error. Signed-out still wins and is silent. `allowUnlocked` is the explicit
+  test-only escape; production never sets it.
+- **One classifier for both directions.** `runWithLock` (`drainLock.js`) tells unavailable, failed and
+  "the work threw" apart; the drainer uses it now and slice 4's pull must. **There is no inbound code in
+  the repository yet** (slice 4 has not started), so "preserve inbound fail-closed" is the contract
+  (G), not an existing behaviour; what exists and is tested is the shared primitive the pull will go
+  through, with a stand-in pull that never starts without the lock.
+- **Recovery.** `createRequiredWebLocksRunExclusive` asks the browser at every call, so a workspace
+  that starts without locks and later has them drains again with no restart.
+- **Lock release.** Web Locks release when the work settles; tested for success, for an unexpected
+  throw (the drain rejects, the lock is free, the next drain runs) and for a rejected request.
+- **Bug found by a test and fixed:** `createWebLocksRunExclusive(undefined)` falls to its default and
+  silently substituted the real `navigator.locks` for a getter that said "none"; the getter's result is
+  now normalised with `?? null`.
+- **Existing tests changed.** (a) Every test drainer built without a lock now passes
+  `allowUnlocked: true`, mechanically (27 constructions in `syncDrainer.test.js` and one each in six
+  other files): same assertions. (b) `syncDrainer.test.js`, "a failing exclusive wrapper does not wedge
+  the drainer": a rejected lock request used to reject the drain; it now resolves `lockFailed`, and the
+  next call still runs. (c) The workspace tests that passed `locks: null` to mean "unlocked" now pass a
+  fake lock manager (`tests/helpers/fakeLocks.js`); the test that asserted the old same-tab fallback is
+  replaced by fail-closed tests. (d) `createWorkspace.crossTabLocking` is now a getter; the start-up
+  warning added in review round 1 is removed (the drainer's warning replaces it).
+- **Historical note.** The Phase 33A entry above ("Where navigator.locks is missing ... returns
+  undefined and the drainer behaves exactly as before") describes the behaviour before this change and
+  is left as written; it is superseded here.
+- **Limitations.** No in-app indication yet: in an unsupported browser the pending-changes count keeps
+  growing and the reason is only in the console. The real Web Locks API in real tabs is still unverified
+  (a fake with the specified semantics is used). Two tabs of one account share a lock; two accounts do
+  not.
 
 ## Phase 8 — Export + PWA polish + hardening — NOT STARTED
 

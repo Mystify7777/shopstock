@@ -68,7 +68,7 @@ describe('Phase 6F — reversal synchronization (frontend half)', () => {
         return respond(req);
       },
     };
-    const drainer = createSyncDrainer({
+    const drainer = createSyncDrainer({ allowUnlocked: true,
       syncQueueLifecycle,
       syncEntryExecutor: createSyncEntryExecutor({ apiClient }),
     });

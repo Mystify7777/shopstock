@@ -1085,11 +1085,25 @@ written one account's server data into another's tables. Now:
   in flight, then closes the database.
 - **The drain lock is per owner** (`shopstock-sync-drain:<ownerId>`): each owner
   has their own queue, so one account's drain neither waits for another's nor
-  runs twice across tabs. Slice 4's pull will take the same lock. This holds
-  only where the browser has Web Locks. Without them the drainer runs unlocked,
-  serialised within one tab only, exactly as before P2 (contract #39 section G
-  keeps outbound push unchanged; only the INBOUND pull fails closed without
-  locks). The workspace reports `crossTabLocking` and warns once when it is off.
+  runs twice across tabs. The inbound pull (slice 4) takes the same lock.
+- **Sync FAILS CLOSED without Web Locks (PR #72; contract #39 section G).** A drain
+  only ever runs while it holds the lock, and a pull will only ever run the same
+  way. If the browser has no Web Locks, or the lock request is rejected, nothing is
+  claimed, recovered, sent or applied, and the drain's result says why:
+  `lockUnavailable` (a property of the browser) or `lockFailed` (the request was
+  rejected; the next sync tries again). The two are told apart in one place
+  (`runWithLock` in `drainLock.js`), shared by outbound and inbound sync, and a
+  task that throws after the lock was granted is neither: it propagates as itself
+  and the lock is released. Availability is asked at every drain, so a browser
+  that gains Web Locks recovers without a restart. There is **no same-tab-only
+  fallback**: a per-tab single-flight guard stops one tab draining twice, it
+  cannot stop two tabs, and sync must not look serialised when it is not. The
+  drainer requires a lock runner (`allowUnlocked` exists for tests only).
+  **User-visible consequence:** in a browser without Web Locks (current Chrome, Edge,
+  Firefox and Safari all have them) the app keeps working and every change is
+  saved on the device, but nothing is sent or received until a supported browser
+  is used. The console warning says so; there is no in-app notice yet (see
+  PROGRESS, PR #72 limitations).
 - **At most one workspace, and no stale publication.** The manager re-reads the
   session after a workspace has opened and before it publishes it: if the account
   moved on while it was opening (slow open, or an open that failed), that

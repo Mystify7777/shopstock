@@ -39,7 +39,7 @@ function composeChain(db) {
   const authManager = createAuthManager({ sessionStore, authClient: createAuthClient(BASE_URL) });
   const apiClient = createApiClient({ authManager, baseUrl: BASE_URL });
   const syncQueueLifecycle = createSyncQueueLifecycle(db);
-  const syncDrainer = createSyncDrainer({
+  const syncDrainer = createSyncDrainer({ allowUnlocked: true,
     syncQueueLifecycle,
     syncEntryExecutor: createSyncEntryExecutor({ apiClient }),
   });

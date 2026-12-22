@@ -74,7 +74,7 @@ describe('6C-5 full-chain integration', () => {
     const apiClient = createApiClient({ authManager, baseUrl: BASE_URL });
     const syncQueueLifecycle = createSyncQueueLifecycle(db);
     const syncEntryExecutor = createSyncEntryExecutor({ apiClient });
-    const syncDrainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+    const syncDrainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle, syncEntryExecutor });
 
     // A valid, already-authenticated session -- most scenarios below
     // don't exercise login itself (that's authManager.test.js's job);

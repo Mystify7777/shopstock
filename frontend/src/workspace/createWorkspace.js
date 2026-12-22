@@ -23,7 +23,7 @@ import { createDefaultClassificationSeeder } from '../services/defaultClassifica
 import { createSyncQueueLifecycle } from '../data/sync/syncQueueLifecycle.js';
 import { createSyncEntryExecutor } from '../data/sync/syncEntryExecutor.js';
 import { createSyncDrainer } from '../data/sync/syncDrainer.js';
-import { createWebLocksRunExclusive } from '../data/sync/drainLock.js';
+import { createWebLocksRunExclusive, createRequiredWebLocksRunExclusive } from '../data/sync/drainLock.js';
 import { createSyncStatusObserver } from '../data/sync/syncStatusObserver.js';
 import { registerConnectivitySyncTrigger } from '../data/sync/syncTriggers.js';
 import { registerMutationSyncTrigger } from '../data/sync/syncMutationTrigger.js';
@@ -38,7 +38,7 @@ const CLOSE_DRAIN_WAIT_MS = 5000;
  *   ownerId: string,
  *   authManager: object,
  *   apiClient: object,
- *   locks?: { request: Function },
+ *   locks?: { request: Function } | (() => { request: Function } | null | undefined),
  *   createDb?: (ownerId: string) => import('dexie').Dexie,
  * }} deps
  */
@@ -46,7 +46,9 @@ export function createWorkspace({
   ownerId,
   authManager,
   apiClient,
-  locks = globalThis.navigator?.locks,
+  // A LockManager, or a function that returns the current one. Asked at every drain, not once, so a
+  // browser or context that gains Web Locks is picked up without recreating the workspace.
+  locks = () => globalThis.navigator?.locks,
   createDb = createOwnerDatabase
 }) {
   if (!isValidOwnerId(ownerId)) throw new TypeError('createWorkspace requires a valid ownerId.');
@@ -68,8 +70,8 @@ export function createWorkspace({
   const isSignedInAsOwner = () =>
     !closed && authManager.getStatus() === AUTH_STATUS.AUTHENTICATED && authManager.getOwnerId() === ownerId;
 
-  const runExclusive = createWebLocksRunExclusive(locks, ownerId);
-  const crossTabLocking = typeof runExclusive === 'function';
+  const getLocks = typeof locks === 'function' ? locks : () => locks;
+  const hasWebLocks = () => typeof createWebLocksRunExclusive(getLocks() ?? null, ownerId) === 'function';
 
   const syncQueueLifecycle = createSyncQueueLifecycle(db);
   const syncEntryExecutor = createSyncEntryExecutor({ apiClient });
@@ -77,11 +79,10 @@ export function createWorkspace({
     syncQueueLifecycle,
     syncEntryExecutor,
     isSignedIn: isSignedInAsOwner,
-    // One drain at a time across tabs, per owner, so entries cannot be sent out of order. Only where
-    // the browser has Web Locks: without them the drainer runs unlocked, serialised within this tab
-    // only. That is the behaviour from before P2, kept on purpose (contract #39 section G: outbound
-    // push is unchanged); only the INBOUND pull of slice 4 fails closed without locks.
-    runExclusive
+    // Every drain runs under this owner's Web Lock, one at a time across tabs, so entries cannot be
+    // sent out of order. WITHOUT Web Locks nothing is drained (reason 'lockUnavailable'): no entry is
+    // claimed, recovered or sent, and there is no same-tab fallback (contract #39 section G).
+    runExclusive: createRequiredWebLocksRunExclusive(getLocks, ownerId)
   });
   const syncStatus = createSyncStatusObserver(db);
 
@@ -95,9 +96,6 @@ export function createWorkspace({
     if (closed) throw new Error('This workspace was closed.');
     await db.open();
     if (closed) return;
-    if (!crossTabLocking) {
-      console.warn('This browser has no Web Locks: syncing is serialised within this tab only.');
-    }
 
     // The starting lists are added once per owner, in the background. A failure leaves the flag
     // unset so the next start tries again. Their queue entries wait until this owner is signed in.
@@ -154,8 +152,13 @@ export function createWorkspace({
   return {
     ownerId,
     db,
-    /** false when the browser has no Web Locks: outbound sync is then serialised within this tab only. */
-    crossTabLocking,
+    /**
+     * Whether Web Locks are available right now. When false, outbound sync (and the inbound pull) are
+     * unavailable: changes stay saved on this device and wait. Never a same-tab-only mode.
+     */
+    get crossTabLocking() {
+      return hasWebLocks();
+    },
     services: {
       productService,
       stockEventService,

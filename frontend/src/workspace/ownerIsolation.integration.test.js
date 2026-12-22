@@ -10,6 +10,7 @@ import { createWorkspace } from './createWorkspace.js';
 import { createWorkspaceManager, WORKSPACE_PHASE } from './workspaceManager.js';
 import { ownerDatabaseName, createOwnerDatabase } from '../data/db/ownerSchema.js';
 import { createFakeSession, createFakeApiClient } from '../../tests/helpers/fakeSession.js';
+import { createFakeLocks } from '../../tests/helpers/fakeLocks.js';
 
 const A = 'owner-a';
 const B = 'owner-b';
@@ -25,13 +26,14 @@ afterEach(async () => {
 });
 
 function device() {
+  const locks = createFakeLocks(); // the browser's lock manager, shared by everything on this device
   const session = createFakeSession();
   const apiClient = createFakeApiClient(session);
   const newManager = () => {
     const m = createWorkspaceManager({
       authManager: session.authManager,
       sessionStore: session.sessionStore,
-      createWorkspace: (ownerId) => createWorkspace({ ownerId, authManager: session.authManager, apiClient, locks: null }),
+      createWorkspace: (ownerId) => createWorkspace({ ownerId, authManager: session.authManager, apiClient, locks }),
     });
     managers.push(m);
     return m;
