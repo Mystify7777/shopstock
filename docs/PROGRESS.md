@@ -1,4 +1,4 @@
-git ap# ShopStock — Build Progress
+# ShopStock — Build Progress
 
 Tracking implementation against the phase plan. Update this file whenever a
 file is completed, so any session can pick up exactly where the last left
