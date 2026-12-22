@@ -3,7 +3,7 @@ import { render, screen, fireEvent, act, waitFor } from '@testing-library/react'
 import { useState, useEffect } from 'react';
 import WorkspaceGate from './WorkspaceGate.jsx';
 import { AppProvider, useAppContext } from '../contexts/AppContext.jsx';
-import { WORKSPACE_PHASE, OWNER_UNKNOWN_REASON } from '../workspace/workspaceManager.js';
+import { WORKSPACE_PHASE, OWNER_UNKNOWN_REASON, FAILURE_REASON } from '../workspace/workspaceManager.js';
 
 function fakeManager(initial) {
   let state = { phase: WORKSPACE_PHASE.IDLE, ownerId: null, workspace: null, reason: null, error: null, ...initial };
@@ -122,6 +122,24 @@ describe('WorkspaceGate', () => {
     manager.sync.mockClear();
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
     await waitFor(() => expect(manager.sync).toHaveBeenCalledTimes(1));
+  });
+
+  it('a close that failed says so, and does not claim the shop data could not be opened', async () => {
+    const manager = fakeManager({ phase: WORKSPACE_PHASE.FAILED, ownerId: 'owner-a', reason: FAILURE_REASON.CLOSE_FAILED, error: new Error('x') });
+    renderGate(manager, <Probe />);
+    expect(screen.getByRole('alert')).toHaveTextContent("couldn't finish closing the previous account's data");
+    expect(screen.getByRole('alert')).not.toHaveTextContent("couldn't open your shop data");
+    manager.sync.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(manager.sync).toHaveBeenCalledTimes(1));
+  });
+
+  it('while the previous account is closing, its screens are not shown', () => {
+    const manager = fakeManager({ phase: WORKSPACE_PHASE.READY, ownerId: 'owner-a', workspace: workspaceFor('owner-a') });
+    renderGate(manager, <Probe />);
+    act(() => manager.set({ phase: WORKSPACE_PHASE.CLOSING, ownerId: 'owner-a' }));
+    expect(screen.queryByTestId('owner')).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toBeInTheDocument();
   });
 
   it('moves on by itself when the manager reports ready', () => {

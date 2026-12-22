@@ -4,7 +4,7 @@ import { fakeJwt, tokenFor } from '../../tests/helpers/fakeJwt.js';
 
 describe('isValidOwnerId', () => {
   it('accepts ids that are safe in a database name', () => {
-    for (const id of ['507f1f77bcf86cd799439011', 'owner-a', 'owner_B', 'a', 'x'.repeat(64)]) {
+    for (const id of ['owner-main-shop', 'owner-a', 'owner_B', 'a', 'x'.repeat(64)]) {
       expect(isValidOwnerId(id), id).toBe(true);
     }
   });
@@ -17,7 +17,7 @@ describe('isValidOwnerId', () => {
 
 describe('ownerIdFromAccessToken', () => {
   it('reads the sub claim', () => {
-    expect(ownerIdFromAccessToken(tokenFor('507f1f77bcf86cd799439011'))).toBe('507f1f77bcf86cd799439011');
+    expect(ownerIdFromAccessToken(tokenFor('owner-main-shop'))).toBe('owner-main-shop');
   });
   it('handles base64url characters and missing padding', () => {
     // a payload whose base64 contains - and _ once converted

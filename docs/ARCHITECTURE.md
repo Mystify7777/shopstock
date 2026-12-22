@@ -1085,7 +1085,21 @@ written one account's server data into another's tables. Now:
   in flight, then closes the database.
 - **The drain lock is per owner** (`shopstock-sync-drain:<ownerId>`): each owner
   has their own queue, so one account's drain neither waits for another's nor
-  runs twice across tabs. Slice 4's pull will take the same lock.
+  runs twice across tabs. Slice 4's pull will take the same lock. This holds
+  only where the browser has Web Locks. Without them the drainer runs unlocked,
+  serialised within one tab only, exactly as before P2 (contract #39 section G
+  keeps outbound push unchanged; only the INBOUND pull fails closed without
+  locks). The workspace reports `crossTabLocking` and warns once when it is off.
+- **At most one workspace, and no stale publication.** The manager re-reads the
+  session after a workspace has opened and before it publishes it: if the account
+  moved on while it was opening (slow open, or an open that failed), that
+  workspace is closed without ever being reported ready or failed, and the loop
+  starts again from the session as it now is. When closing begins the old
+  workspace is withdrawn (`closing`, no workspace exposed). **A workspace that
+  cannot be closed is kept and reported `failed / closeFailed`; nothing else is
+  opened until closing it succeeds**, and a retry retries the close.
+  `close()` is safe to repeat: a failed database close is retried, triggers and
+  the drain guard are already off.
 - **Known residual.** The guard and the request are two steps. If another tab
   replaces the stored session between them, one request can leave under the new
   account's token. A server-side check that the request's token owner equals an

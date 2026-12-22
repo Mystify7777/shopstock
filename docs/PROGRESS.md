@@ -4067,6 +4067,17 @@ Design: `docs/ARCHITECTURE.md`, "Account isolation".
   sign-in drain, close mid-request), `WorkspaceGate`, and A to sign out to B to sign out to A with
   pending and failed entries and an offline start. Each new guard was mutated once to confirm its
   test fails.
+- **Review round 1 (PR #72), fixed:** (1) the manager re-reads the session after a workspace opens
+  and never publishes an owner who is no longer the target, including when the open fails; (3) a
+  workspace that cannot be closed is kept, reported `failed / closeFailed`, blocks any other owner
+  opening, and is retried; `close()` is repeatable; the old owner's screens are withdrawn as closing
+  starts. Smaller items: `sessionStore.js` and `useAuthSession.js` comments corrected; the
+  `ownerIdentity.test.js` fixture that looked like a secret (a 24-hex id) replaced by a plain id.
+  (2) **Missing Web Locks: not changed, deliberately.** Outbound sync without Web Locks runs unlocked,
+  serialised within the tab, as before P2, which the approved contract (#39 G) keeps; making it fail
+  closed would stop syncing entirely on such browsers. The comment now says this precisely, the
+  workspace exposes `crossTabLocking` and warns once, and the INBOUND pull (slice 4) is the part that
+  fails closed. Open question for the owner if outbound should change too.
 - **Not in P2a:** adoption of pre-P2 data (P2b) and the `X-Shop-Owner` server check (P2c). Do not
   release P2a without P2b: the pre-P2 data would be hidden.
 

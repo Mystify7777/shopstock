@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { createWorkspace } from './createWorkspace.js';
-import { ownerDatabaseName } from '../data/db/ownerSchema.js';
+import { ownerDatabaseName, createOwnerDatabase } from '../data/db/ownerSchema.js';
 import { createFakeSession, createFakeApiClient } from '../../tests/helpers/fakeSession.js';
 import Dexie from 'dexie';
 
@@ -118,6 +118,37 @@ describe('createWorkspace', () => {
     });
   });
 
+  describe('cross-tab locking', () => {
+    const fakeLocks = () => ({ requested: [], request(name, cb) { this.requested.push(name); return cb(); } });
+
+    it('is on, and uses this owner\'s lock, when the browser has Web Locks', async () => {
+      const session = createFakeSession();
+      session.signIn('owner-a');
+      const locks = fakeLocks();
+      const workspace = createWorkspace({ ownerId: 'owner-a', authManager: session.authManager, apiClient: createFakeApiClient(session), locks });
+      made.push(workspace); owners.add('owner-a');
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      expect(workspace.crossTabLocking).toBe(true);
+      await workspace.start();
+      await workspace.services.syncDrainer.drain();
+      expect(locks.requested.length).toBeGreaterThan(0);
+      expect(new Set(locks.requested)).toEqual(new Set(['shopstock-sync-drain:owner-a']));
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it('is off, said out loud once, and outbound sync still works in this tab, as it did before P2', async () => {
+      const { workspace, session, apiClient } = setup('owner-a'); // locks: null
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      expect(workspace.crossTabLocking).toBe(false);
+      await workspace.start();
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0][0]).toMatch(/no Web Locks/);
+      await addEntry(workspace.db, 1);
+      session.signIn('owner-a');
+      await vi.waitFor(() => expect(apiClient.requests.length).toBeGreaterThan(0));
+    });
+  });
+
   describe('close', () => {
     it('closes the database, and nothing is sent afterwards, even if the owner signs in', async () => {
       const { workspace, session, apiClient } = setup('owner-a');
@@ -157,5 +188,53 @@ describe('createWorkspace', () => {
       expect(apiClient.requests).toHaveLength(1); // the second was never claimed
       expect(workspace.db.isOpen()).toBe(false);
     });
+  });
+});
+
+describe('close that fails', () => {
+  function failingCloseWorkspace() {
+    const session = createFakeSession();
+    const apiClient = createFakeApiClient(session);
+    let failures = 1;
+    const workspace = createWorkspace({
+      ownerId: 'owner-a', authManager: session.authManager, apiClient, locks: null,
+      createDb: (ownerId) => {
+        const db = createOwnerDatabase(ownerId);
+        const realClose = db.close.bind(db);
+        db.close = () => {
+          if (failures-- > 0) throw new Error('close failed');
+          realClose();
+        };
+        return db;
+      },
+    });
+    made.push(workspace); owners.add('owner-a');
+    return { workspace, session, apiClient };
+  }
+
+  it('throws, keeps refusing every drain, and a second close() retries and succeeds', async () => {
+    const { workspace, session, apiClient } = failingCloseWorkspace();
+    await workspace.start();
+    await addEntry(workspace.db, 1);
+    await expect(workspace.close()).rejects.toThrow('close failed');
+    expect(workspace.db.isOpen()).toBe(true); // it really is still open
+    session.signIn('owner-a');
+    expect(await workspace.services.syncDrainer.drain()).toMatchObject({ stopped: true, reason: 'signedOut' });
+    expect(apiClient.requests).toEqual([]);
+    await workspace.close(); // retry
+    expect(workspace.db.isOpen()).toBe(false);
+    await workspace.close(); // and now it is a no-op
+  });
+
+  it('still stops its triggers when the database will not close', async () => {
+    const { workspace, session, apiClient } = failingCloseWorkspace();
+    await workspace.start();
+    await addEntry(workspace.db, 1);
+    expect(session.listenerCount()).toBe(1);
+    await expect(workspace.close()).rejects.toThrow();
+    expect(session.listenerCount()).toBe(0); // unregistered even though the database would not close
+    session.signIn('owner-a'); // would have drained if the sign-in trigger were still registered
+    await new Promise((r) => setTimeout(r, 30));
+    expect(apiClient.requests).toEqual([]);
   });
 });

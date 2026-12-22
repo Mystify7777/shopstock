@@ -92,9 +92,10 @@ export function useAuthSession() {
     });
 
     if (authManager.getStatus() !== AUTH_STATUS.AUTHENTICATED) {
-      // startup trigger in main.jsx has usually already started a
-      // restore; authManager.refresh() is single-flight, so this joins
-      // that attempt rather than starting a second one.
+      // This is the application's only session restore (main.jsx no longer
+      // starts one, #39 P2). authManager.refresh() is single-flight, so a
+      // restore started elsewhere (a retry from WorkspaceGate) is joined
+      // rather than duplicated.
       authManager.restoreSession().then(
         () => {
           if (!active) return;

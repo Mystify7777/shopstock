@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { createWorkspaceManager, WORKSPACE_PHASE, OWNER_UNKNOWN_REASON } from './workspaceManager.js';
+import { createWorkspaceManager, WORKSPACE_PHASE, OWNER_UNKNOWN_REASON, FAILURE_REASON } from './workspaceManager.js';
 import { createFakeSession } from '../../tests/helpers/fakeSession.js';
 
 // A workspace stand-in that records its life, so the tests are about the manager's decisions only.
@@ -179,16 +179,215 @@ describe('workspaceManager', () => {
     expect(seen).toEqual([WORKSPACE_PHASE.OPENING, WORKSPACE_PHASE.READY]);
     error.mockRestore();
   });
+});
 
-  it('a failure while closing the old workspace does not stop the new one opening', async () => {
-    const { manager, session, made } = harness();
-    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+const deferred = () => {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => ((resolve = res), (reject = rej)));
+  return { promise, resolve, reject };
+};
+const phasesSeen = (manager) => {
+  const seen = [];
+  manager.subscribe((s) => seen.push({ phase: s.phase, ownerId: s.ownerId, hasWorkspace: Boolean(s.workspace) }));
+  return seen;
+};
+const quiet = () => vi.spyOn(console, 'error').mockImplementation(() => {});
+
+describe('the account changes while a workspace is still opening', () => {
+  it('never reports the old owner as ready: it is closed unpublished and the new owner opens', async () => {
+    const { manager, session, events, createWorkspace, made } = harness();
+    const slow = deferred();
+    createWorkspace.mockImplementationOnce((ownerId) => {
+      const ws = {
+        ownerId, services: {},
+        start: vi.fn(async () => { events.push(`start ${ownerId}`); await slow.promise; }),
+        close: vi.fn(async () => events.push(`close ${ownerId}`)),
+      };
+      made.push(ws);
+      return ws;
+    });
+    const seen = phasesSeen(manager);
+    session.signIn('owner-a');
+    const first = manager.sync();
+    await vi.waitFor(() => expect(events).toContain('start owner-a'));
+    session.signIn('owner-b'); // the session moves on while A is still opening
+    const second = manager.sync();
+    slow.resolve();
+    await Promise.all([first, second]);
+
+    expect(seen.filter((s) => s.phase === WORKSPACE_PHASE.READY).map((s) => s.ownerId)).toEqual(['owner-b']);
+    expect(seen.some((s) => s.ownerId === 'owner-a' && s.hasWorkspace)).toBe(false);
+    expect(events).toEqual(['start owner-a', 'close owner-a', 'start owner-b']);
+    expect(manager.getState()).toMatchObject({ phase: WORKSPACE_PHASE.READY, ownerId: 'owner-b' });
+  });
+
+  it('signing out while it opens closes it unpublished and ends idle', async () => {
+    const { manager, session, events, createWorkspace, made } = harness();
+    const slow = deferred();
+    createWorkspace.mockImplementationOnce((ownerId) => {
+      const ws = { ownerId, services: {}, start: vi.fn(async () => { await slow.promise; }), close: vi.fn(async () => events.push(`close ${ownerId}`)) };
+      made.push(ws);
+      return ws;
+    });
+    const seen = phasesSeen(manager);
+    session.signIn('owner-a');
+    const first = manager.sync();
+    await vi.waitFor(() => expect(made).toHaveLength(1));
+    session.signOut();
+    const second = manager.sync();
+    slow.resolve();
+    await Promise.all([first, second]);
+    expect(seen.some((s) => s.phase === WORKSPACE_PHASE.READY)).toBe(false);
+    expect(events).toEqual(['close owner-a']);
+    expect(manager.getState().phase).toBe(WORKSPACE_PHASE.IDLE);
+  });
+
+  it('an open that FAILS after the session moved on is not reported as a failure for the old owner', async () => {
+    const { manager, session, events, createWorkspace, made } = harness();
+    const slow = deferred();
+    const error = quiet();
+    createWorkspace.mockImplementationOnce((ownerId) => {
+      const ws = { ownerId, services: {}, start: vi.fn(async () => { await slow.promise; }), close: vi.fn(async () => events.push(`close ${ownerId}`)) };
+      made.push(ws);
+      return ws;
+    });
+    const seen = phasesSeen(manager);
+    session.signIn('owner-a');
+    const first = manager.sync();
+    await vi.waitFor(() => expect(made).toHaveLength(1));
+    session.signIn('owner-b');
+    const second = manager.sync();
+    slow.reject(new Error('IndexedDB blocked'));
+    await Promise.all([first, second]);
+    expect(seen.some((s) => s.phase === WORKSPACE_PHASE.FAILED)).toBe(false);
+    expect(manager.getState()).toMatchObject({ phase: WORKSPACE_PHASE.READY, ownerId: 'owner-b' });
+    expect(events).toContain('close owner-a');
+    error.mockRestore();
+  });
+
+  it('with no further sync queued, the manager itself notices and ends on the current account', async () => {
+    const { manager, session, createWorkspace, made, events } = harness();
+    const slow = deferred();
+    createWorkspace.mockImplementationOnce((ownerId) => {
+      const ws = { ownerId, services: {}, start: vi.fn(async () => { await slow.promise; }), close: vi.fn(async () => events.push(`close ${ownerId}`)) };
+      made.push(ws);
+      return ws;
+    });
+    session.signIn('owner-a');
+    const only = manager.sync();
+    await vi.waitFor(() => expect(made).toHaveLength(1));
+    session.signIn('owner-b'); // nobody calls sync() for this
+    slow.resolve();
+    await only;
+    expect(manager.getState()).toMatchObject({ phase: WORKSPACE_PHASE.READY, ownerId: 'owner-b' });
+  });
+});
+
+describe('closing the previous workspace fails', () => {
+  async function openedThenSwitchTo(manager, session, made, owner) {
     session.signIn('owner-a');
     await manager.sync();
     made[0].close.mockRejectedValueOnce(new Error('close failed'));
+    session.signIn(owner);
+    await manager.sync();
+  }
+
+  it('is FAILED / closeFailed, the next owner is NOT opened, and no workspace is exposed', async () => {
+    const { manager, session, made, createWorkspace } = harness();
+    const error = quiet();
+    const seen = phasesSeen(manager);
+    await openedThenSwitchTo(manager, session, made, 'owner-b');
+    expect(manager.getState()).toMatchObject({ phase: WORKSPACE_PHASE.FAILED, reason: FAILURE_REASON.CLOSE_FAILED, workspace: null, ownerId: 'owner-a' });
+    expect(createWorkspace).toHaveBeenCalledTimes(1); // owner-b never opened
+    // from the moment closing began, A's workspace is no longer exposed
+    const afterClosing = seen.slice(seen.findIndex((s) => s.phase === WORKSPACE_PHASE.CLOSING));
+    expect(afterClosing.every((s) => !s.hasWorkspace)).toBe(true);
+    error.mockRestore();
+  });
+
+  it('keeps the workspace it could not close, retries closing it, and opens the next owner once that works', async () => {
+    const { manager, session, made, events } = harness();
+    const error = quiet();
+    await openedThenSwitchTo(manager, session, made, 'owner-b');
+    await manager.sync(); // retry: the mock now closes fine
+    expect(made[0].close).toHaveBeenCalledTimes(2);
+    expect(manager.getState()).toMatchObject({ phase: WORKSPACE_PHASE.READY, ownerId: 'owner-b' });
+    expect(events).toEqual(['start owner-a', 'close owner-a', 'start owner-b']);
+    error.mockRestore();
+  });
+
+  it('keeps failing, and keeps owner-b closed, for as long as the close keeps failing', async () => {
+    const { manager, session, made, createWorkspace } = harness();
+    const error = quiet();
+    session.signIn('owner-a');
+    await manager.sync();
+    made[0].close.mockRejectedValue(new Error('stuck'));
     session.signIn('owner-b');
     await manager.sync();
-    expect(manager.getState()).toMatchObject({ phase: WORKSPACE_PHASE.READY, ownerId: 'owner-b' });
+    await manager.sync();
+    await manager.sync();
+    expect(manager.getState().phase).toBe(WORKSPACE_PHASE.FAILED);
+    expect(createWorkspace).toHaveBeenCalledTimes(1);
+    expect(made[0].close).toHaveBeenCalledTimes(3);
     error.mockRestore();
+  });
+
+  it('signing out with a close that fails is also reported, not hidden as idle', async () => {
+    const { manager, session, made } = harness();
+    const error = quiet();
+    session.signIn('owner-a');
+    await manager.sync();
+    made[0].close.mockRejectedValueOnce(new Error('close failed'));
+    session.signOut();
+    await manager.sync();
+    expect(manager.getState()).toMatchObject({ phase: WORKSPACE_PHASE.FAILED, reason: FAILURE_REASON.CLOSE_FAILED });
+    error.mockRestore();
+  });
+
+  it('a workspace that failed to OPEN and also fails to close is reported as the close failure', async () => {
+    const { manager, session, createWorkspace, made } = harness();
+    const error = quiet();
+    createWorkspace.mockImplementationOnce((ownerId) => {
+      const ws = { ownerId, services: {}, start: vi.fn(async () => { throw new Error('open failed'); }), close: vi.fn(async () => { throw new Error('close failed'); }) };
+      made.push(ws);
+      return ws;
+    });
+    session.signIn('owner-a');
+    await manager.sync();
+    expect(manager.getState()).toMatchObject({ phase: WORKSPACE_PHASE.FAILED, reason: FAILURE_REASON.CLOSE_FAILED });
+    error.mockRestore();
+  });
+
+  it('an ordinary open failure is FAILED / openFailed', async () => {
+    const { manager, session, createWorkspace, made } = harness();
+    const error = quiet();
+    createWorkspace.mockImplementationOnce((ownerId) => {
+      const ws = { ownerId, services: {}, start: vi.fn(async () => { throw new Error('open failed'); }), close: vi.fn(async () => {}) };
+      made.push(ws);
+      return ws;
+    });
+    session.signIn('owner-a');
+    await manager.sync();
+    expect(manager.getState()).toMatchObject({ phase: WORKSPACE_PHASE.FAILED, reason: FAILURE_REASON.OPEN_FAILED });
+    error.mockRestore();
+  });
+});
+
+describe('the previous owner\'s screens are withdrawn as soon as closing starts', () => {
+  it('publishes CLOSING with no workspace before the old one has finished closing', async () => {
+    const { manager, session, made } = harness();
+    session.signIn('owner-a');
+    await manager.sync();
+    const closing = deferred();
+    made[0].close.mockImplementationOnce(() => closing.promise);
+    const seen = phasesSeen(manager);
+    session.signIn('owner-b');
+    const pending = manager.sync();
+    await vi.waitFor(() => expect(seen.some((s) => s.phase === WORKSPACE_PHASE.CLOSING)).toBe(true));
+    expect(manager.getState()).toMatchObject({ phase: WORKSPACE_PHASE.CLOSING, workspace: null });
+    closing.resolve();
+    await pending;
+    expect(manager.getState()).toMatchObject({ phase: WORKSPACE_PHASE.READY, ownerId: 'owner-b' });
   });
 });

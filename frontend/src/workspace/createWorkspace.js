@@ -68,14 +68,20 @@ export function createWorkspace({
   const isSignedInAsOwner = () =>
     !closed && authManager.getStatus() === AUTH_STATUS.AUTHENTICATED && authManager.getOwnerId() === ownerId;
 
+  const runExclusive = createWebLocksRunExclusive(locks, ownerId);
+  const crossTabLocking = typeof runExclusive === 'function';
+
   const syncQueueLifecycle = createSyncQueueLifecycle(db);
   const syncEntryExecutor = createSyncEntryExecutor({ apiClient });
   const syncDrainer = createSyncDrainer({
     syncQueueLifecycle,
     syncEntryExecutor,
     isSignedIn: isSignedInAsOwner,
-    // One drain at a time across tabs, per owner, so entries cannot be sent out of order.
-    runExclusive: createWebLocksRunExclusive(locks, ownerId)
+    // One drain at a time across tabs, per owner, so entries cannot be sent out of order. Only where
+    // the browser has Web Locks: without them the drainer runs unlocked, serialised within this tab
+    // only. That is the behaviour from before P2, kept on purpose (contract #39 section G: outbound
+    // push is unchanged); only the INBOUND pull of slice 4 fails closed without locks.
+    runExclusive
   });
   const syncStatus = createSyncStatusObserver(db);
 
@@ -89,6 +95,9 @@ export function createWorkspace({
     if (closed) throw new Error('This workspace was closed.');
     await db.open();
     if (closed) return;
+    if (!crossTabLocking) {
+      console.warn('This browser has no Web Locks: syncing is serialised within this tab only.');
+    }
 
     // The starting lists are added once per owner, in the background. A failure leaves the flag
     // unset so the next start tries again. Their queue entries wait until this owner is signed in.
@@ -106,26 +115,47 @@ export function createWorkspace({
     if (isSignedInAsOwner()) void drainQuietly();
   }
 
-  /** Stops everything and closes the database. Safe to call more than once. */
+  let databaseClosed = false;
+
+  /**
+   * Stops everything and closes the database. Safe to call again: if closing failed, the next call
+   * retries what is left (the database), and it throws again if that still fails.
+   */
   async function close() {
-    if (closed) return;
     closed = true; // from here the guard refuses every drain, so an in-flight one stops at its next claim
-    for (const undo of teardown.splice(0)) undo();
-    // A drain that is mid-request finishes that entry, then stops. Wait for it, but not forever.
-    let timer;
-    await Promise.race([
-      syncDrainer.drain().catch(() => {}),
-      new Promise((resolve) => {
-        timer = setTimeout(resolve, CLOSE_DRAIN_WAIT_MS);
-      })
-    ]);
-    clearTimeout(timer);
-    db.close();
+    let firstError = null;
+    for (const undo of teardown.splice(0)) {
+      try {
+        undo();
+      } catch (error) {
+        firstError ??= error;
+      }
+    }
+    if (!databaseClosed) {
+      // A drain that is mid-request finishes that entry, then stops. Wait for it, but not forever.
+      let timer;
+      await Promise.race([
+        syncDrainer.drain().catch(() => {}),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, CLOSE_DRAIN_WAIT_MS);
+        })
+      ]);
+      clearTimeout(timer);
+      try {
+        db.close();
+        databaseClosed = true;
+      } catch (error) {
+        firstError ??= error;
+      }
+    }
+    if (firstError) throw firstError;
   }
 
   return {
     ownerId,
     db,
+    /** false when the browser has no Web Locks: outbound sync is then serialised within this tab only. */
+    crossTabLocking,
     services: {
       productService,
       stockEventService,

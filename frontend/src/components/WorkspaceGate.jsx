@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AppProvider, useAppContext } from '../contexts/AppContext.jsx';
-import { WORKSPACE_PHASE, OWNER_UNKNOWN_REASON } from '../workspace/workspaceManager.js';
+import { WORKSPACE_PHASE, OWNER_UNKNOWN_REASON, FAILURE_REASON } from '../workspace/workspaceManager.js';
 
 // Opens the signed-in account's shop data and hands the rest of the app the services built on it
 // (#39 P2). It sits inside AuthGate, so it only renders while a session is signed in or can be
@@ -59,10 +59,14 @@ export default function WorkspaceGate({ children }) {
   }
 
   if (state.phase === WORKSPACE_PHASE.FAILED) {
+    const message =
+      state.reason === FAILURE_REASON.CLOSE_FAILED
+        ? "We couldn't finish closing the previous account's data on this device. Try again, or reload the page."
+        : "We couldn't open your shop data on this device.";
     return (
       <div className="auth-screen">
         <p role="alert" className="notice notice--danger">
-          {"We couldn't open your shop data on this device."}
+          {message}
         </p>
         <button type="button" className="quiet-action touch-link" onClick={retry}>
           Try again

@@ -1,14 +1,17 @@
 // Session store — Dexie `session` table persistence.
 //
 // The `session` table (frontend/src/data/db/schema.js: `session: 'key'`) is
-// a single-row key-value store. Per the locked Phase 6B2 contract, it holds
-// exactly one thing: the refresh token needed to restore an authenticated
-// session on startup. The access token is NEVER persisted here or anywhere
-// else durable — it lives in memory only, owned by authManager.js.
+// a single-row key-value store. Per the locked Phase 6B2 contract it holds the
+// refresh token needed to restore an authenticated session on startup, and,
+// since #39 P2, the id of the account (owner) that token belongs to:
+// `{ refreshToken }` or `{ refreshToken, ownerId }`. Nothing else. The owner
+// lives in the same row so it is set, replaced and cleared with the credential
+// and can never outlive it. The access token is NEVER persisted here or
+// anywhere else durable — it lives in memory only, owned by authManager.js.
 //
 // This file owns:
-//   - reading the persisted refresh token
-//   - persisting a refresh token (login, successful refresh rotation)
+//   - reading the persisted refresh token and its owner
+//   - persisting a refresh token with its owner (login, successful refresh rotation)
 //   - clearing the persisted refresh token (logout, failed refresh)
 //
 // This file does NOT own:
@@ -67,8 +70,9 @@ export function createSessionStore(db) {
    *
    * A successful call fully overwrites the prior session record — this is
    * a single-row table, so there is no notion of merging with existing
-   * fields (the persisted shape is intentionally minimal, per the locked
-   * contract: `{ refreshToken }`, nothing else).
+   * fields: an owner stored with the previous token is never kept. The
+   * persisted shape is intentionally minimal: `{ refreshToken }`, plus
+   * `ownerId` when one is given (#39 P2).
    *
    * @param {string} refreshToken
    * @param {string|null} [ownerId] the account this token belongs to. Optional: a token whose

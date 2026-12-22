@@ -52,6 +52,8 @@ export function createFakeSession() {
       notify();
     },
     storedOwner: () => stored?.ownerId ?? null,
+    /** How many subscribers are registered on authManager (to prove teardown unregisters them). */
+    listenerCount: () => listeners.size,
   };
 }
 
