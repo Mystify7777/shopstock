@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { connectDb, disconnectDb } from '../config/db.js';
 import { Change, ChangeCounter } from '../models/changeLogModel.js';
@@ -13,9 +14,29 @@ import { connectFailureMessage } from './connectFailure.js';
 // ONLY run this once every instance that can write to this database logs its writes. An older
 // instance writing without the counter leaves the backfilled entry stale, and a second run
 // skips documents that are already logged, so it would NOT repair that.
+//
+// Epochs: the COMMAND (this script run as a program) stamps every counter that has no epoch before
+// it backfills. Calling backfillChanges() directly does not; use stampMissingEpochs() as well.
 
 export const SYNCED_MODELS = [Category, Location, Tag, Unit, Product, StockEvent, ProductChangeEvent];
 export const CONFIRM_FLAG = '--all-writers-log-changes';
+
+/**
+ * Give every counter that has no epoch one. A counter written before epochs existed gets its epoch
+ * from its next write, but a log that is already complete would otherwise never get one, and
+ * GET /api/changes refuses to serve a counter without it. Takes no revision. Safe beside live
+ * writers: both this and a write set the epoch only while it is missing.
+ * @param {string} [only] limit to one owner
+ * @returns {Promise<number>} how many counters were stamped
+ */
+export async function stampMissingEpochs(only) {
+  const missing = { epoch: null }; // matches a missing field as well as null
+  let stamped = 0;
+  for await (const { _id } of ChangeCounter.find(only ? { ...missing, _id: only } : missing, { _id: 1 }).lean().cursor()) {
+    stamped += (await ChangeCounter.updateOne({ _id, ...missing }, { $set: { epoch: randomUUID() } })).modifiedCount;
+  }
+  return stamped;
+}
 
 /** One document, one transaction. @returns {Promise<boolean>} true if an entry was appended. */
 export async function backfillDocument(Model, ownerId, id, limits) {
@@ -79,6 +100,7 @@ async function main() {
     console.error(connectFailureMessage(err));
     process.exit(2);
   }
+  console.log('[backfill] epochs stamped:', await stampMissingEpochs());
   const totals = await backfillChanges();
   console.log('[backfill]', totals);
   await disconnectDb();

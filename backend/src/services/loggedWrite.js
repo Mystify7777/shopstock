@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import mongoose from 'mongoose';
 import { AppError } from '../middleware/AppError.js';
 import { Change, ChangeCounter } from '../models/changeLogModel.js';
@@ -38,10 +39,12 @@ const realSleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 async function takeRevision(ownerId, session) {
   try {
+    // One atomic pipeline update: the next revision, and the log's epoch if it has none yet (a new
+    // counter, or one that predates epochs). An epoch that exists is never touched here.
     const counter = await ChangeCounter.findOneAndUpdate(
       { _id: ownerId },
-      { $inc: { rev: 1 } },
-      { session, upsert: true, new: true }
+      [{ $set: { rev: { $add: [{ $ifNull: ['$rev', 0] }, 1] }, epoch: { $ifNull: ['$epoch', randomUUID()] } } }],
+      { session, upsert: true, new: true, updatePipeline: true }
     ).lean();
     return counter.rev;
   } catch (err) {

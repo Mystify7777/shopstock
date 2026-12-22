@@ -3,6 +3,7 @@
 
 import { test, describe, before, beforeEach, after, mock } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import mongoose from 'mongoose';
 import request from 'supertest';
@@ -26,6 +27,7 @@ const put = (owner, path, body) => request(app).put(`/api/${path}`).set(auth(own
 
 const log = (owner = A) => Change.find({ ownerId: owner }).sort({ rev: 1 }).lean();
 const counter = async (owner = A) => (await ChangeCounter.findById(owner).lean())?.rev ?? 0;
+const epochOf = async (owner = A) => (await ChangeCounter.findById(owner).lean())?.epoch ?? null;
 const snapshot = async () => ({
   counter: await counter(),
   log: (await log()).length,
@@ -370,9 +372,9 @@ describe('change log', () => {
 
     test('nothing new is an empty page that ends at head', async () => {
       const res = await get(A, '?since=1');
-      assert.deepEqual(res.body, { entries: [], nextSince: 1, head: 1, hasMore: false });
+      assert.deepEqual(res.body, { entries: [], nextSince: 1, head: 1, hasMore: false, epoch: await epochOf(A) });
       const empty = await get(B, '?since=0');
-      assert.deepEqual(empty.body, { entries: [], nextSince: 0, head: 0, hasMore: false });
+      assert.deepEqual(empty.body, { entries: [], nextSince: 0, head: 0, hasMore: false, epoch: null });
     });
 
     test('limit is capped at 500 whatever is asked', async () => {
@@ -415,11 +417,117 @@ describe('change log', () => {
 
     test('rejects bad parameters', async () => {
       await writeUnits(1);
-      for (const query of ['', '?since=-1', '?since=abc', '?since=1.5', '?since=0&limit=0', '?since=0&limit=x', '?since=0&until=99', '?since=3&until=2', '?since=9', '?since[]=0', '?since=0&until=']) {
+      for (const query of ['', '?since=-1', '?since=abc', '?since=1.5', '?since=0&limit=0', '?since=0&limit=x', '?since=3&until=2', '?since[]=0', '?since=0&until=']) {
         const res = await get(A, query);
         assert.equal(res.status, 400, query);
         assert.equal(res.body.error.code, 'VALIDATION_ERROR', query);
       }
+    });
+
+    test('malformed or self-contradicting requests are 400 even when they also point beyond the log', async () => {
+      await writeUnits(1); // head is 2
+      for (const query of ['?since=9&until=5', '?since=abc&until=99', '?since=0&until=x', '?since=99&until=98', '?since=9&limit=0']) {
+        const res = await get(A, query);
+        assert.equal(res.status, 400, query);
+        assert.equal(res.body.error.code, 'VALIDATION_ERROR', query);
+      }
+    });
+
+    test('a cursor or an upper bound beyond the log is 409 CONFLICT, never 400', async () => {
+      await writeUnits(1); // head is 2
+      for (const query of ['?since=3', '?since=9', '?since=0&until=3', '?since=0&until=99', '?since=2&until=3']) {
+        const res = await get(A, query);
+        assert.equal(res.status, 409, query);
+        assert.equal(res.body.error.code, 'CONFLICT', query);
+      }
+      assert.equal((await get(B, '?since=1')).status, 409); // no log at all: any cursor above 0 is ahead of it
+    });
+
+    test('a cursor exactly at the head is fine, and so is since=until', async () => {
+      await writeUnits(1);
+      assert.equal((await get(A, '?since=2')).status, 200);
+      assert.equal((await get(A, '?since=2&until=2')).status, 200);
+      assert.equal((await get(B, '?since=0')).status, 200);
+    });
+  });
+
+  describe('log epoch', () => {
+    const get = (owner, query = '?since=0') => request(app).get(`/api/changes${query}`).set(auth(owner));
+    beforeEach(clearTestDb); // the suite seeds owner A's log; these tests start from no log at all
+
+    test('the first logged write gives the counter an epoch, and every page returns it', async () => {
+      assert.equal((await get(A)).body.epoch, null); // nothing committed yet: no counter, no epoch
+      await put(A, 'units/u1', { name: 'Kg' });
+      const epoch = await epochOf();
+      assert.match(epoch, /^[0-9a-f-]{36}$/);
+      const first = await get(A, '?since=0&limit=1');
+      assert.equal(first.body.epoch, epoch);
+      assert.equal((await get(A, '?since=1')).body.epoch, epoch);
+    });
+
+    test('later writes never change it', async () => {
+      await put(A, 'units/u1', { name: 'Kg' });
+      const epoch = await epochOf();
+      for (let i = 2; i < 6; i++) await put(A, `units/u${i}`, { name: `U${i}` });
+      assert.equal(await counter(), 5);
+      assert.equal(await epochOf(), epoch);
+      assert.equal((await get(A)).body.epoch, epoch);
+    });
+
+    test('each owner has its own', async () => {
+      await put(A, 'units/u1', { name: 'Kg' });
+      await put(B, 'units/u1', { name: 'Kg' });
+      assert.notEqual(await epochOf(A), await epochOf(B));
+    });
+
+    test('first-ever writes that race create one counter with one epoch', async () => {
+      const results = await Promise.all([1, 2, 3, 4, 5].map((i) => put(A, `units/r${i}`, { name: `R${i}` })));
+      assert.ok(results.every((r) => r.status === 200 || r.status === 201), JSON.stringify(results.map((r) => r.status)));
+      assert.equal(await counter(), 5);
+      assert.equal(await ChangeCounter.countDocuments({ _id: A }), 1);
+      assert.equal((await get(A)).body.epoch, await epochOf());
+    });
+
+    test('a first write that is rejected leaves no counter, so no epoch exists yet', async () => {
+      const res = await put(A, 'stock-events/e1', stockBody('e1')); // its product does not exist
+      assert.equal(res.status, 404);
+      assert.equal(await ChangeCounter.countDocuments({ _id: A }), 0);
+      assert.equal((await get(A)).body.epoch, null);
+    });
+
+    test('a counter that predates epochs is refused with 500 until it is stamped, and a write stamps it', async (t) => {
+      t.mock.method(console, 'error', () => {});
+      const now = new Date();
+      await Unit.collection.insertOne({ _id: 'old', ownerId: A, name: 'Old', archived: false, isDefault: false, updatedAt: now });
+      await ChangeCounter.collection.insertOne({ _id: A, rev: 1 }); // the shape slice 3 wrote
+      const refused = await get(A);
+      assert.equal(refused.status, 500);
+      assert.equal(refused.body.error.code, 'INTERNAL_ERROR');
+      assert.equal((await get(A, '?since=9')).status, 409); // an impossible cursor is still reported as such
+      await put(A, 'units/new', { name: 'New' });
+      assert.equal(await counter(), 2); // the revision continued, it did not restart
+      const ok = await get(A);
+      assert.equal(ok.status, 200);
+      assert.equal(ok.body.epoch, await epochOf());
+      assert.ok(ok.body.epoch);
+    });
+
+    test('a replaced log is visible to a client: the counter is gone (409) or the epoch differs', async () => {
+      await put(A, 'units/u1', { name: 'Kg' });
+      await put(A, 'units/u2', { name: 'L' }); // head 3
+      const before = (await get(A)).body.epoch;
+      // replaced by a log that has grown past the old cursor: only the epoch can tell
+      await ChangeCounter.collection.deleteMany({});
+      await Change.collection.deleteMany({});
+      for (let i = 0; i < 4; i++) await put(A, `units/n${i}`, { name: `N${i}` });
+      const after = await get(A, '?since=3');
+      assert.equal(after.status, 200); // the cursor looks valid...
+      assert.notEqual(after.body.epoch, before); // ...and the epoch is what exposes the replacement
+      // replaced by a shorter log: 409
+      await ChangeCounter.collection.deleteMany({});
+      await Change.collection.deleteMany({});
+      await put(A, 'units/z', { name: 'Z' });
+      assert.equal((await get(A, '?since=3')).status, 409);
     });
   });
 
@@ -618,6 +726,87 @@ describe('change log', () => {
       });
       assert.equal(secondResult, false);
       assert.deepEqual((await notesLogged('race2')).map((e) => e.doc.notes), ['Live']);
+    });
+
+    describe('stampMissingEpochs', () => {
+      let stampMissingEpochs;
+      before(async () => ({ stampMissingEpochs } = await import('../src/scripts/backfillChanges.js')));
+      beforeEach(clearTestDb); // start from no counters at all
+      const raw = () => ChangeCounter.collection.find({}).sort({ _id: 1 }).toArray();
+
+      test('stamps counters with no epoch (missing or null), leaves existing epochs alone, takes no revision', async () => {
+        await ChangeCounter.collection.insertMany([
+          { _id: 'missing', rev: 4 },
+          { _id: 'nulled', rev: 2, epoch: null },
+          { _id: 'has', rev: 7, epoch: 'keep-me' }
+        ]);
+        assert.equal(await stampMissingEpochs(), 2);
+        const [has, missing, nulled] = await raw();
+        assert.equal(has.epoch, 'keep-me');
+        assert.match(missing.epoch, /^[0-9a-f-]{36}$/);
+        assert.match(nulled.epoch, /^[0-9a-f-]{36}$/);
+        assert.notEqual(missing.epoch, nulled.epoch);
+        assert.deepEqual([has.rev, missing.rev, nulled.rev], [7, 4, 2]);
+        assert.equal(await Change.countDocuments(), 0);
+      });
+
+      test('a second run stamps nothing, and `only` limits it to one owner', async () => {
+        await ChangeCounter.collection.insertMany([{ _id: 'a', rev: 1 }, { _id: 'b', rev: 1 }]);
+        assert.equal(await stampMissingEpochs('a'), 1);
+        assert.equal((await ChangeCounter.findById('b').lean()).epoch, undefined);
+        assert.equal(await stampMissingEpochs(), 1);
+        const epochs = (await raw()).map((c) => c.epoch);
+        assert.equal(await stampMissingEpochs(), 0);
+        assert.deepEqual((await raw()).map((c) => c.epoch), epochs);
+      });
+
+      test('a counter whose log is already complete is served once it is stamped', async () => {
+        await put(A, 'units/u1', { name: 'Kg' });
+        await ChangeCounter.collection.updateOne({ _id: A }, { $unset: { epoch: '' } }); // a slice 3 counter
+        const get = () => request(app).get('/api/changes?since=0').set(auth(A));
+        const refused = await (async () => { const orig = console.error; console.error = () => {}; try { return await get(); } finally { console.error = orig; } })();
+        assert.equal(refused.status, 500);
+        assert.equal(await stampMissingEpochs(), 1);
+        const ok = await get();
+        assert.equal(ok.status, 200);
+        assert.equal(ok.body.epoch, await epochOf());
+        assert.equal(await counter(), 1); // stamping took no revision
+      });
+
+      test('only the command stamps: backfillChanges() alone leaves a counter without an epoch', async () => {
+        const { backfillChanges } = await import('../src/scripts/backfillChanges.js');
+        await put(A, 'units/u1', { name: 'Kg' });
+        await ChangeCounter.collection.updateOne({ _id: A }, { $unset: { epoch: '' } });
+        assert.deepEqual(await backfillChanges(), { appended: 0, skipped: 1, failed: 0 });
+        assert.equal((await ChangeCounter.collection.findOne({ _id: A })).epoch, undefined);
+      });
+
+      test('the command stamps first, takes no revision, and refuses to run without its confirmation flag', async () => {
+        await put(A, 'units/u1', { name: 'Kg' });
+        await ChangeCounter.collection.updateOne({ _id: A }, { $unset: { epoch: '' } });
+        const env = { ...process.env, MONGODB_URI: new URL(mongoose.connection.getClient().s.url).toString() };
+        const run = (args) => spawnSync(process.execPath, ['src/scripts/backfillChanges.js', ...args], { env, encoding: 'utf8', timeout: 60_000 });
+        const refused = run([]);
+        assert.equal(refused.status, 2);
+        assert.equal((await ChangeCounter.collection.findOne({ _id: A })).epoch, undefined);
+        const ran = run(['--all-writers-log-changes']);
+        assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+        assert.match(ran.stdout, /epochs stamped: 1/);
+        const counter = await ChangeCounter.collection.findOne({ _id: A });
+        assert.match(counter.epoch, /^[0-9a-f-]{36}$/);
+        assert.equal(counter.rev, 1);
+        assert.match(run(['--all-writers-log-changes']).stdout, /epochs stamped: 0/); // a rerun stamps nothing
+      });
+
+      test('a live write and the stamp racing never leave two epochs: the first one set wins', async () => {
+        await ChangeCounter.collection.insertOne({ _id: A, rev: 1 });
+        await Promise.all([stampMissingEpochs(), put(A, 'units/u1', { name: 'Kg' })]);
+        const epoch = await epochOf();
+        assert.ok(epoch);
+        await stampMissingEpochs();
+        await put(A, 'units/u2', { name: 'L' });
+        assert.equal(await epochOf(), epoch);
+      });
     });
   });
 });

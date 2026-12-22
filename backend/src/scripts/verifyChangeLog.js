@@ -14,6 +14,7 @@ import { connectFailureMessage } from './connectFailure.js';
 //
 // Per owner it checks:
 //   - revisions run 1..n with no gap, and the counter equals the last revision (so `head` is reachable);
+//   - the counter, if there is one, has an epoch (the log's generation, served by GET /api/changes);
 //   - every entry holds 1 to 3 documents;
 //   - every document has a log entry, and its NEWEST entry equals its current state (not stale).
 // A mismatch is re-read once before it counts, because a live write can land between the reads.
@@ -36,10 +37,16 @@ async function latestEntryDigest(ownerId, kind, docId) {
 }
 
 async function verifyOwner(ownerId) {
-  const report = { ownerId, counter: null, lastRev: 0, entries: 0, gaps: 0, badSize: 0, unlogged: 0, stale: 0, orphans: 0, examples: [] };
+  const report = { ownerId, counter: null, epoch: null, noEpoch: 0, lastRev: 0, entries: 0, gaps: 0, badSize: 0, unlogged: 0, stale: 0, orphans: 0, examples: [] };
   const note = (text) => { if (report.examples.length < 10) report.examples.push(text); };
 
-  report.counter = (await ChangeCounter.findById(ownerId).lean())?.rev ?? null;
+  const counterDoc = await ChangeCounter.findById(ownerId).lean();
+  report.counter = counterDoc?.rev ?? null;
+  report.epoch = counterDoc?.epoch ?? null;
+  if (counterDoc && !counterDoc.epoch) { // GET /api/changes refuses to serve it; backfill:changes stamps it
+    report.noEpoch = 1;
+    note('the counter has no epoch');
+  }
   const latest = new Map(); // kind+id -> digest of the newest logged version
   let expected = 1;
   for await (const entry of Change.find({ ownerId }).sort({ rev: 1 }).lean().cursor()) {
@@ -73,7 +80,7 @@ async function verifyOwner(ownerId) {
     }
   }
   for (const k of latest.keys()) if (!seen.has(k)) report.orphans += 1; // logged, but the document is gone (informational)
-  report.ok = report.gaps === 0 && report.badSize === 0 && report.unlogged === 0 && report.stale === 0;
+  report.ok = report.noEpoch === 0 && report.gaps === 0 && report.badSize === 0 && report.unlogged === 0 && report.stale === 0;
   return report;
 }
 
@@ -149,7 +156,7 @@ async function main() {
   const result = await verifyChangeLog({ only: owner });
   console.log('\nChange log:');
   for (const o of result.owners) {
-    console.log(`  owner ${o.ownerId}: ${o.ok ? 'ok' : 'PROBLEM'} | revisions ${o.entries}, counter ${o.counter}, gaps ${o.gaps}, unlogged ${o.unlogged}, stale ${o.stale}, orphans ${o.orphans}`);
+    console.log(`  owner ${o.ownerId}: ${o.ok ? 'ok' : 'PROBLEM'} | revisions ${o.entries}, counter ${o.counter}, epoch ${o.counter === null ? 'n/a' : o.epoch ?? 'MISSING'}, gaps ${o.gaps}, unlogged ${o.unlogged}, stale ${o.stale}, orphans ${o.orphans}`);
     for (const line of o.examples) console.log(`      ${line}`);
   }
   console.log(`\nRESULT: ${ok && result.ok ? 'PASS' : 'FAIL'}`);

@@ -55,6 +55,27 @@ describe('verifyChangeLog', () => {
     assert.equal(r.unlogged, 1);
   });
 
+  test('a counter with no epoch is a problem, with the example named, and the check stays read-only', async () => {
+    await ChangeCounter.collection.updateOne({ _id: A }, { $unset: { epoch: '' } });
+    const before = await ChangeCounter.collection.findOne({ _id: A });
+    const r = await verify();
+    assert.equal(r.ok, false);
+    assert.equal(r.noEpoch, 1);
+    assert.ok(r.examples.some((e) => /no epoch/.test(e)));
+    assert.deepEqual(await ChangeCounter.collection.findOne({ _id: A }), before); // reported, not repaired
+  });
+
+  test('a null epoch counts as missing, and a log with an epoch is clean', async () => {
+    assert.equal((await verify()).noEpoch, 0);
+    await ChangeCounter.collection.updateOne({ _id: A }, { $set: { epoch: null } });
+    assert.equal((await verify()).noEpoch, 1);
+  });
+
+  test('an owner with no counter has nothing to stamp', async () => {
+    const r = (await verifyChangeLog({ only: 'nobody' })).owners[0];
+    assert.deepEqual([r.ok, r.noEpoch, r.counter, r.epoch], [true, 0, null, null]);
+  });
+
   test('a missing revision is a gap', async () => {
     await Change.collection.deleteOne({ ownerId: A, rev: 2 });
     const r = await verify();

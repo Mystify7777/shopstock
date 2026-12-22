@@ -3999,6 +3999,47 @@ three). `GET /api/changes?since&until&limit` serves it in pages of at most 500 e
   documents in 2.83 s and appended none on rerun. No production dataset was copied;
   realistic-data backfill throughput remains unmeasured. Nothing reads the log yet.
 
+### #39 P1 — change-log epoch, `409` for a cursor beyond the log (server only)
+
+Prerequisite for slice 4 (client merge), from the slice 4 plan review. Server only; no client file
+changed and nothing reads the log yet.
+
+- **`409 CONFLICT` for a cursor beyond the log.** `GET /api/changes` now checks, in this order:
+  parameter syntax and ranges (`400`); `since > until` (`400`); `since` or `until` beyond the current
+  revision (`409`). A request that is both malformed and beyond the log is therefore a `400`. The
+  client may answer a `409`, and only a `409`, with a full re-pull. No new error code was added.
+- **Log epoch.** The owner's counter carries an `epoch`, a random id naming one generation of the
+  log, returned on every page as `epoch`. It is set in the same atomic update that takes a revision,
+  only while it is missing (a new counter, or a slice 3 counter on its next write), so it never
+  changes by itself and racing first writes agree on one. `epoch` is `null` only when no revision has
+  ever been committed (head 0). A counter that exists without an epoch is answered `500` rather than
+  guessed at.
+- **Client rules for `null` (to be implemented in slice 4).** A device with no established epoch and
+  cursor 0 that is served `null` is at an empty server: nothing to apply, and it stays at cursor 0
+  with no epoch. A first non-null epoch is adopted only from cursor 0, while applying from revision 1.
+  A device holding an established epoch and cursor above 0 that is served `null`, a different epoch,
+  or a `409` is in recovery. It never treats a later epoch as a continuation of an earlier one.
+- **Backfill and verifier.** The `backfill:changes` command first stamps every counter with no epoch
+  (takes no revision; safe beside live writers). Only the command does: `backfillChanges()` called
+  directly leaves counters as they are, so its result shape is unchanged. `verify:changes` fails a counter with no epoch and prints
+  each owner's epoch.
+- **`rotate:changes-epoch`.** An explicit, compare-and-set script for the one case that needs it, a
+  restore from backup. It needs `--confirm-database` to equal the database actually connected to,
+  `--owner`, and `--expect-epoch` (a second run with the same arguments is rejected); supports
+  `--dry-run`; changes one field only; never prints the connection string. Nothing in the application
+  imports it. See `docs/CHANGE_EPOCH_RUNBOOK.md`.
+- **Known limit.** An epoch detects a log that was recreated. A restore brings the old epoch back,
+  which is why rotation after a restore is mandatory and is a runbook step, not automatic.
+- **Contract wording corrected.** Field LWW is timestamp-only: the incoming change wins when no
+  timestamp is stored or `incoming >= stored` (milliseconds). `eventId` records which event holds the
+  win; it never breaks a tie. A tie goes to the later arrival.
+- **Tests.** Backend 541 to 574. New: ordering of the three checks, 409 cases and the cursor at
+  exactly head, epoch on every page and stable across writes, racing first writes, a rejected first
+  write leaving no counter, an unstamped counter (500, then stamped by a write), a replaced log seen
+  through the epoch and through 409, `stampMissingEpochs`, the verifier's epoch check, and the
+  rotation script (library and command line). Each new guard was mutated once to confirm its test
+  fails. Frontend untouched.
+
 ## Phase 8 — Export + PWA polish + hardening — NOT STARTED
 
 > Candidate items surfaced during 7I. **Not scoped and not committed to;** listed
