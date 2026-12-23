@@ -9,6 +9,7 @@ import mongoose from 'mongoose';
 import request from 'supertest';
 import { connectTestDb, clearTestDb, disconnectTestDb } from './helpers/testDb.js';
 import { createApp } from '../src/app.js';
+import { plain } from './helpers/plainOutput.js';
 import { signAccessToken } from '../src/services/tokenService.js';
 import { Change, ChangeCounter } from '../src/models/changeLogModel.js';
 import { Product } from '../src/models/productModel.js';
@@ -790,12 +791,12 @@ describe('change log', () => {
         assert.equal(refused.status, 2);
         assert.equal((await ChangeCounter.collection.findOne({ _id: A })).epoch, undefined);
         const ran = run(['--all-writers-log-changes']);
-        assert.equal(ran.status, 0, ran.stdout + ran.stderr);
-        assert.match(ran.stdout, /epochs stamped: 1/);
+        assert.equal(ran.status, 0, plain(ran.stdout + ran.stderr));
+        assert.match(plain(ran.stdout), /epochs stamped: 1/); // plain(): the number is colour-coded when colour is on
         const counter = await ChangeCounter.collection.findOne({ _id: A });
         assert.match(counter.epoch, /^[0-9a-f-]{36}$/);
         assert.equal(counter.rev, 1);
-        assert.match(run(['--all-writers-log-changes']).stdout, /epochs stamped: 0/); // a rerun stamps nothing
+        assert.match(plain(run(['--all-writers-log-changes']).stdout), /epochs stamped: 0/); // a rerun stamps nothing
       });
 
       test('a live write and the stamp racing never leave two epochs: the first one set wins', async () => {

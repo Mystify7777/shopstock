@@ -10,6 +10,7 @@ import mongoose from 'mongoose';
 import request from 'supertest';
 import { connectTestDb, clearTestDb, disconnectTestDb } from './helpers/testDb.js';
 import { createApp } from '../src/app.js';
+import { plain } from './helpers/plainOutput.js';
 import { signAccessToken } from '../src/services/tokenService.js';
 import { Change, ChangeCounter } from '../src/models/changeLogModel.js';
 import { rotateChangeEpoch, RotationRefused } from '../src/scripts/rotateChangeEpoch.js';
@@ -128,20 +129,20 @@ describe('rotateChangeEpoch', () => {
     test('without the three required flags it prints usage and exits 2, before connecting', () => {
       const r = run(['--owner', A], { MONGODB_URI: 'mongodb://127.0.0.1:1/x?serverSelectionTimeoutMS=300' });
       assert.equal(r.status, 2);
-      assert.match(r.stderr, /Usage:/);
+      assert.match(plain(r.stderr), /Usage:/);
     });
 
     test('without MONGODB_URI it refuses, and a .env file is never read', () => {
       const r = run(['--confirm-database', 'x', '--owner', A, '--expect-epoch', 'none'], { MONGODB_URI: '' });
       assert.equal(r.status, 2);
-      assert.match(r.stderr, /MONGODB_URI is not set/);
+      assert.match(plain(r.stderr), /MONGODB_URI is not set/);
     });
 
     test('a --confirm-database that is not the connected database changes nothing', async () => {
       const dbName = mongoose.connection.name;
       const r = run(['--confirm-database', 'some_other_db', '--owner', A, '--expect-epoch', epoch], { MONGODB_URI: uriFor(dbName) });
-      assert.equal(r.status, 2, r.stdout + r.stderr);
-      assert.match(r.stderr, new RegExp(`Connected to database "${dbName}"`));
+      assert.equal(r.status, 2, plain(r.stdout + r.stderr));
+      assert.match(plain(r.stderr), new RegExp(`Connected to database "${dbName}"`));
       assert.equal((await counterOf()).epoch, epoch);
     });
 
@@ -149,12 +150,14 @@ describe('rotateChangeEpoch', () => {
       const dbName = mongoose.connection.name;
       const uri = uriFor(dbName);
       const r = run(['--confirm-database', dbName, '--owner', A, '--expect-epoch', epoch], { MONGODB_URI: uri });
-      assert.equal(r.status, 0, r.stdout + r.stderr);
+      assert.equal(r.status, 0, plain(r.stdout + r.stderr));
       const now = (await counterOf()).epoch;
       assert.notEqual(now, epoch);
-      assert.ok(r.stdout.includes(`Old epoch: ${epoch}`) && r.stdout.includes(`New epoch: ${now}`), r.stdout);
-      assert.ok(r.stdout.includes(`Database: ${dbName}`) && r.stdout.includes(A));
-      assert.ok(!r.stdout.includes(uri) && !r.stderr.includes(uri) && !/mongodb:\/\//.test(r.stdout + r.stderr));
+      const out = plain(r.stdout);
+      const err = plain(r.stderr);
+      assert.ok(out.includes(`Old epoch: ${epoch}`) && out.includes(`New epoch: ${now}`), out);
+      assert.ok(out.includes(`Database: ${dbName}`) && out.includes(A));
+      assert.ok(!out.includes(uri) && !err.includes(uri) && !/mongodb:\/\//.test(out + err));
       const again = run(['--confirm-database', dbName, '--owner', A, '--expect-epoch', epoch], { MONGODB_URI: uri });
       assert.equal(again.status, 1); // the repeat is rejected
       assert.equal((await counterOf()).epoch, now);
@@ -163,8 +166,8 @@ describe('rotateChangeEpoch', () => {
     test('--dry-run through the command line changes nothing', async () => {
       const dbName = mongoose.connection.name;
       const r = run(['--confirm-database', dbName, '--owner', A, '--expect-epoch', epoch, '--dry-run'], { MONGODB_URI: uriFor(dbName) });
-      assert.equal(r.status, 0, r.stdout + r.stderr);
-      assert.match(r.stdout, /Dry run: nothing was changed/);
+      assert.equal(r.status, 0, plain(r.stdout + r.stderr));
+      assert.match(plain(r.stdout), /Dry run: nothing was changed/);
       assert.equal((await counterOf()).epoch, epoch);
     });
   });
