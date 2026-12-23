@@ -31,6 +31,8 @@ import { createStockEventService } from '../../frontend/src/services/stockEventS
 import { createSyncQueueLifecycle } from '../../frontend/src/data/sync/syncQueueLifecycle.js';
 import { createSyncEntryExecutor } from '../../frontend/src/data/sync/syncEntryExecutor.js';
 import { createSyncDrainer } from '../../frontend/src/data/sync/syncDrainer.js';
+import { createWebLocksRunExclusive, drainLockName } from '../../frontend/src/data/sync/drainLock.js';
+import { createFakeLocks } from '../../frontend/tests/helpers/fakeLocks.js';
 import { createSessionStore } from '../../frontend/src/auth/sessionStore.js';
 import { createAuthClient } from '../../frontend/src/auth/authClient.js';
 import { createAuthManager } from '../../frontend/src/auth/authManager.js';
@@ -46,6 +48,7 @@ describe('Phase 6G — real frontend sync chain against the real backend', () =>
   let apiClient;
   let authManager;
   let syncDrainer;
+  let fakeLocks;
   let productRepository;
   let productService;
   let stockService;
@@ -73,9 +76,14 @@ describe('Phase 6G — real frontend sync chain against the real backend', () =>
     apiClient = createApiClient({ authManager, baseUrl });
     await authManager.login(USER.username, USER.password); // real /api/auth/login
 
+    // Sync fails closed without Web Locks (PR #72), so this chain gets a real lock path: a lock manager
+    // with the specified semantics, and the same runner the application builds from it, named for the
+    // account that just signed in (its id read from the real token the real backend issued).
+    fakeLocks = createFakeLocks();
     syncDrainer = createSyncDrainer({
       syncQueueLifecycle: createSyncQueueLifecycle(db),
       syncEntryExecutor: createSyncEntryExecutor({ apiClient }),
+      runExclusive: createWebLocksRunExclusive(fakeLocks, authManager.getOwnerId()),
     });
     classifications = createClassificationRepository(db);
     productRepository = createProductRepository(db);
@@ -135,6 +143,17 @@ describe('Phase 6G — real frontend sync chain against the real backend', () =>
     assert.equal(Object.hasOwn(rawChange, 'accepted'), false);
     const listed = await apiClient.request({ method: 'GET', path: `/api/product-change-events?productId=${product.id}` });
     assert.equal(listed.find((e) => e._id === changeRow.entityId).accepted, true);
+  });
+
+  test('the drain went through the account\'s Web Lock, and released it (the fail-closed path is the one under test)', async () => {
+    const owner = authManager.getOwnerId();
+    assert.ok(owner, 'the real token carries an owner id');
+    await productService.createProduct({ name: 'Locked sync' });
+    const result = await syncDrainer.drain();
+    assert.equal(result.stopped, false);
+    assert.ok(result.processed > 0);
+    assert.deepEqual([...new Set(fakeLocks.granted)], [drainLockName(owner)]);
+    assert.equal(fakeLocks.held.size, 0);
   });
 
   test('idempotent redelivery: re-queueing an already-synced StockEvent does not apply it twice', async () => {

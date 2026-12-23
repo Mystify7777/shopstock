@@ -61,11 +61,11 @@ describe('syncDrainer', () => {
 
   describe('createSyncDrainer', () => {
     it('throws if syncQueueLifecycle is missing', () => {
-      expect(() => createSyncDrainer({ syncEntryExecutor: {} })).toThrow(TypeError);
+      expect(() => createSyncDrainer({ allowUnlocked: true, syncEntryExecutor: {} })).toThrow(TypeError);
     });
 
     it('throws if syncEntryExecutor is missing', () => {
-      expect(() => createSyncDrainer({ syncQueueLifecycle })).toThrow(TypeError);
+      expect(() => createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle })).toThrow(TypeError);
     });
   });
 
@@ -76,7 +76,7 @@ describe('syncDrainer', () => {
   describe('empty queue', () => {
     it('resolves with all-zero result and no stop reason', async () => {
       const syncEntryExecutor = makeMockExecutor({});
-      const drainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+      const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle, syncEntryExecutor });
 
       const result = await drainer.drain();
 
@@ -85,7 +85,7 @@ describe('syncDrainer', () => {
 
     it('does not call executeSyncEntry at all', async () => {
       const syncEntryExecutor = makeMockExecutor({});
-      const drainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+      const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle, syncEntryExecutor });
 
       await drainer.drain();
 
@@ -103,7 +103,7 @@ describe('syncDrainer', () => {
       const syncEntryExecutor = makeMockExecutor({
         'cat-a': { kind: SYNC_OUTCOME.SUCCESS, response: { ok: true } },
       });
-      const drainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+      const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle, syncEntryExecutor });
 
       const result = await drainer.drain();
 
@@ -123,7 +123,7 @@ describe('syncDrainer', () => {
           return { kind: SYNC_OUTCOME.SUCCESS, response: {} };
         }),
       };
-      const drainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+      const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle, syncEntryExecutor });
 
       const result = await drainer.drain();
 
@@ -146,7 +146,7 @@ describe('syncDrainer', () => {
           return { kind: SYNC_OUTCOME.SUCCESS, response: {} };
         }),
       };
-      const drainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+      const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle, syncEntryExecutor });
 
       await drainer.drain();
 
@@ -167,7 +167,7 @@ describe('syncDrainer', () => {
         'cat-a': { kind: SYNC_OUTCOME.API_ERROR, error: new ApiRequestError('VALIDATION_ERROR', 'Bad request.', 400) },
         'cat-b': { kind: SYNC_OUTCOME.SUCCESS, response: {} },
       });
-      const drainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+      const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle, syncEntryExecutor });
 
       const result = await drainer.drain();
 
@@ -184,7 +184,7 @@ describe('syncDrainer', () => {
       const syncEntryExecutor = makeMockExecutor({
         'cat-a': { kind: SYNC_OUTCOME.API_ERROR, error: new ApiRequestError('NOT_FOUND', 'x', 404) },
       });
-      const drainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+      const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle, syncEntryExecutor });
 
       await drainer.drain();
 
@@ -197,7 +197,7 @@ describe('syncDrainer', () => {
       const syncEntryExecutor = makeMockExecutor({
         'cat-a': { kind: SYNC_OUTCOME.API_ERROR, error: new ApiRequestError('NOT_FOUND', 'x', 404) },
       });
-      const drainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+      const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle, syncEntryExecutor });
 
       await drainer.drain();
       const secondResult = await drainer.drain();
@@ -218,7 +218,7 @@ describe('syncDrainer', () => {
       const syncEntryExecutor = makeMockExecutor({
         'cat-a': { kind: SYNC_OUTCOME.API_NETWORK_ERROR, error: new ApiNetworkError(new Error('offline')) },
       });
-      const drainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+      const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle, syncEntryExecutor });
 
       const result = await drainer.drain();
 
@@ -233,7 +233,7 @@ describe('syncDrainer', () => {
         'cat-a': { kind: SYNC_OUTCOME.API_NETWORK_ERROR, error: new ApiNetworkError(new Error('offline')) },
         'cat-b': { kind: SYNC_OUTCOME.SUCCESS, response: {} },
       });
-      const drainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+      const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle, syncEntryExecutor });
 
       await drainer.drain();
 
@@ -245,7 +245,7 @@ describe('syncDrainer', () => {
       const syncEntryExecutor = makeMockExecutor({
         'cat-a': { kind: SYNC_OUTCOME.AUTH_NETWORK_ERROR, error: new AuthNetworkError(new Error('offline')) },
       });
-      const drainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+      const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle, syncEntryExecutor });
 
       await drainer.drain();
 
@@ -262,7 +262,7 @@ describe('syncDrainer', () => {
           { kind: SYNC_OUTCOME.SUCCESS, response: {} },
         ],
       });
-      const drainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+      const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle, syncEntryExecutor });
 
       const first = await drainer.drain();
       expect(first.stopped).toBe(true);
@@ -277,7 +277,7 @@ describe('syncDrainer', () => {
       const syncEntryExecutor = makeMockExecutor({
         'cat-a': { kind: SYNC_OUTCOME.AUTH_ERROR, error: new AuthApiError('UNAUTHORIZED', 'x', 401) },
       });
-      const drainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+      const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle, syncEntryExecutor });
 
       const result = await drainer.drain();
 
@@ -290,7 +290,7 @@ describe('syncDrainer', () => {
       const syncEntryExecutor = makeMockExecutor({
         'cat-a': { kind: SYNC_OUTCOME.API_ERROR, error: new ApiRequestError('INTERNAL_ERROR', 'x', 500) },
       });
-      const drainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+      const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle, syncEntryExecutor });
 
       const result = await drainer.drain();
 
@@ -309,7 +309,7 @@ describe('syncDrainer', () => {
       const syncEntryExecutor = makeMockExecutor({
         'cat-a': { kind: SYNC_OUTCOME.SUCCESS, response: {} },
       });
-      const drainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+      const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle, syncEntryExecutor });
 
       const result = await drainer.drain();
 
@@ -334,7 +334,7 @@ describe('syncDrainer', () => {
       const syncEntryExecutor = {
         executeSyncEntry: vi.fn(() => new Promise((resolve) => { resolveExecute = resolve; })),
       };
-      const drainer = createSyncDrainer({ syncQueueLifecycle: spiedLifecycle, syncEntryExecutor });
+      const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle: spiedLifecycle, syncEntryExecutor });
 
       const p1 = drainer.drain();
       const p2 = drainer.drain(); // joins the same in-flight drain
@@ -365,7 +365,7 @@ describe('syncDrainer', () => {
         'cat-a': { kind: SYNC_OUTCOME.SUCCESS, response: {} },
         'cat-b': { kind: SYNC_OUTCOME.SUCCESS, response: {} },
       });
-      const drainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+      const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle, syncEntryExecutor });
 
       const p1 = drainer.drain();
       const p2 = drainer.drain();
@@ -385,7 +385,7 @@ describe('syncDrainer', () => {
         'cat-a': { kind: SYNC_OUTCOME.SUCCESS, response: {} },
         'cat-b': { kind: SYNC_OUTCOME.SUCCESS, response: {} },
       });
-      const drainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+      const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle, syncEntryExecutor });
 
       const first = await drainer.drain();
       expect(first.processed).toBe(1);
@@ -415,7 +415,7 @@ describe('syncDrainer', () => {
       const syncEntryExecutor = {
         executeSyncEntry: vi.fn().mockRejectedValue(bug),
       };
-      const drainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+      const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle, syncEntryExecutor });
 
       await expect(drainer.drain()).rejects.toBe(bug);
 
@@ -438,7 +438,7 @@ describe('syncDrainer', () => {
           return { kind: SYNC_OUTCOME.SUCCESS, response: {} };
         }),
       };
-      const drainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+      const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle, syncEntryExecutor });
 
       await expect(drainer.drain()).rejects.toBe(bug);
 
@@ -454,7 +454,7 @@ describe('syncDrainer', () => {
   describe('scope boundary', () => {
     it('does not expose any retry/backoff/timer configuration', () => {
       const syncEntryExecutor = makeMockExecutor({});
-      const drainer = createSyncDrainer({ syncQueueLifecycle, syncEntryExecutor });
+      const drainer = createSyncDrainer({ allowUnlocked: true, syncQueueLifecycle, syncEntryExecutor });
       expect(drainer.retry).toBeUndefined();
       expect(drainer.setBackoff).toBeUndefined();
       expect(drainer.startPolling).toBeUndefined();
@@ -475,7 +475,7 @@ describe('syncDrainer: signed-out gate (isSignedIn)', () => {
 
   it('signed out: touches neither the queue nor the network, and says why it stopped', async () => {
     const deps = stubs();
-    const drainer = createSyncDrainer({ ...deps, isSignedIn: () => false });
+    const drainer = createSyncDrainer({ allowUnlocked: true, ...deps, isSignedIn: () => false });
     expect(await drainer.drain()).toEqual({ processed: 0, failed: 0, stopped: true, reason: 'signedOut' });
     expect(deps.syncQueueLifecycle.recoverStaleProcessingEntries).not.toHaveBeenCalled();
     expect(deps.syncQueueLifecycle.claimNextPending).not.toHaveBeenCalled();
@@ -484,7 +484,7 @@ describe('syncDrainer: signed-out gate (isSignedIn)', () => {
 
   it('signed in: drains as usual', async () => {
     const deps = stubs();
-    const drainer = createSyncDrainer({ ...deps, isSignedIn: () => true });
+    const drainer = createSyncDrainer({ allowUnlocked: true, ...deps, isSignedIn: () => true });
     expect(await drainer.drain()).toEqual({ processed: 0, failed: 0, stopped: false, reason: null });
     expect(deps.syncQueueLifecycle.recoverStaleProcessingEntries).toHaveBeenCalledTimes(1);
   });
@@ -492,7 +492,7 @@ describe('syncDrainer: signed-out gate (isSignedIn)', () => {
   it('is asked every time: signing in between two calls changes the answer', async () => {
     const deps = stubs();
     let signedIn = false;
-    const drainer = createSyncDrainer({ ...deps, isSignedIn: () => signedIn });
+    const drainer = createSyncDrainer({ allowUnlocked: true, ...deps, isSignedIn: () => signedIn });
     expect((await drainer.drain()).stopped).toBe(true);
     signedIn = true;
     expect((await drainer.drain()).stopped).toBe(false);
@@ -500,7 +500,7 @@ describe('syncDrainer: signed-out gate (isSignedIn)', () => {
 
   it('omitted: behaves exactly as before (always drains)', async () => {
     const deps = stubs();
-    const drainer = createSyncDrainer(deps);
+    const drainer = createSyncDrainer({ ...deps, allowUnlocked: true });
     expect((await drainer.drain()).stopped).toBe(false);
     expect(deps.syncQueueLifecycle.claimNextPending).toHaveBeenCalled();
   });
@@ -565,7 +565,11 @@ describe('syncDrainer: cross-tab exclusivity (runExclusive)', () => {
     const deps = stubs();
     let calls = 0;
     const drainer = createSyncDrainer({ ...deps, runExclusive: (task) => (calls++ === 0 ? Promise.reject(new Error('lock failed')) : task()) });
-    await expect(drainer.drain()).rejects.toThrow('lock failed');
+    // Changed in #39 P2a (PR #72): a lock that cannot be taken is a result, not a rejection, and
+    // nothing is processed; the drainer is not wedged and the next call tries again.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(await drainer.drain()).toEqual({ processed: 0, failed: 0, stopped: true, reason: 'lockFailed' });
+    warn.mockRestore();
     expect((await drainer.drain()).stopped).toBe(false);
   });
 });

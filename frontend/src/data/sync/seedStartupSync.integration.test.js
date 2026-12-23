@@ -28,7 +28,7 @@ const REFRESH_TOKEN = '0123456789abcdef'.repeat(4);
 function compose(db, { gated = true } = {}) {
   const authManager = createAuthManager({ sessionStore: createSessionStore(db), authClient: createAuthClient(BASE_URL) });
   const apiClient = createApiClient({ authManager, baseUrl: BASE_URL });
-  const syncDrainer = createSyncDrainer({
+  const syncDrainer = createSyncDrainer({ allowUnlocked: true,
     syncQueueLifecycle: createSyncQueueLifecycle(db),
     syncEntryExecutor: createSyncEntryExecutor({ apiClient }),
     ...(gated ? { isSignedIn: () => authManager.getStatus() === AUTH_STATUS.AUTHENTICATED } : {})

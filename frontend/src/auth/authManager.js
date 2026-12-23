@@ -34,6 +34,8 @@
 // Status constants
 // ---------------------------------------------------------------------------
 
+import { ownerIdFromAccessToken } from './ownerIdentity.js';
+
 export const AUTH_STATUS = Object.freeze({
   UNAUTHENTICATED: 'unauthenticated',
   AUTHENTICATED: 'authenticated',
@@ -129,6 +131,15 @@ export function createAuthManager({ sessionStore, authClient }) {
   }
 
   /**
+   * The account the current in-memory session belongs to (#39 P2): the access token's `sub`, or null
+   * when signed out or when the token carries none. Used to pick the local database and to refuse
+   * to sync one account's queue under another account's session.
+   */
+  function getOwnerId() {
+    return accessToken === null ? null : ownerIdFromAccessToken(accessToken);
+  }
+
+  /**
    * Atomically install a fresh credential pair as the current session.
    * "Atomic" here means: persistence of the new refresh token is
    * awaited and confirmed BEFORE the in-memory access token/status are
@@ -137,7 +148,7 @@ export function createAuthManager({ sessionStore, authClient }) {
    * specific failure behavior required at that call site.
    */
   async function installCredentials({ accessToken: newAccessToken, refreshToken: newRefreshToken }) {
-    await sessionStore.setRefreshToken(newRefreshToken);
+    await sessionStore.setRefreshToken(newRefreshToken, ownerIdFromAccessToken(newAccessToken));
     const previousStatus = status;
     accessToken = newAccessToken;
     status = AUTH_STATUS.AUTHENTICATED;
@@ -331,6 +342,7 @@ export function createAuthManager({ sessionStore, authClient }) {
   return {
     getStatus,
     getAccessToken,
+    getOwnerId,
     login,
     restoreSession,
     refresh,

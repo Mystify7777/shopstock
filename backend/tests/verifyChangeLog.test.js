@@ -15,6 +15,7 @@ import { StockEvent } from '../src/models/stockEventModel.js';
 import { createProductService } from '../src/services/productService.js';
 import { verifyChangeLog, checkIndexes, makeReadOnly } from '../src/scripts/verifyChangeLog.js';
 import { connectFailureMessage } from '../src/scripts/connectFailure.js';
+import { plain } from './helpers/plainOutput.js';
 
 const CONFIG = { jwtAccessSecret: 'test-secret' };
 const A = 'owner-a';
@@ -185,9 +186,9 @@ describe('verifyChangeLog', () => {
       env: { ...process.env, MONGODB_URI: url.toString() }, encoding: 'utf8', timeout: 60_000
     });
     // An empty database has no indexes, so the preflight must fail, loudly, without fixing it.
-    assert.equal(run.status, 1, run.stdout + run.stderr);
-    assert.match(run.stdout, /MISSING/);
-    assert.match(run.stdout, /RESULT: FAIL/);
+    assert.equal(run.status, 1, plain(run.stdout + run.stderr));
+    assert.match(plain(run.stdout), /MISSING/);
+    assert.match(plain(run.stdout), /RESULT: FAIL/);
     const created = await mongoose.connection.client.db('verify_cli_readonly').listCollections().toArray();
     assert.deepEqual(created, []);
   });
